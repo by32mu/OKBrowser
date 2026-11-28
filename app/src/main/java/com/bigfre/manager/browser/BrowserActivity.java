@@ -3,12 +3,16 @@ package com.bigfre.manager.browser;
 import android.annotation.SuppressLint;
 import android.app.DownloadManager;
 import android.app.PictureInPictureParams;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Bitmap;
+import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -18,11 +22,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.Rational;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.PixelCopy;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
@@ -39,6 +46,7 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.SeekBar;
@@ -104,6 +112,7 @@ public class BrowserActivity extends BaseActivity {
 
     private WebView web;
     private EditText address;
+    private ImageView backSnapshot;
     private TextView videoBadge;
     private ProgressBar progress;
     private FrameLayout fullscreen;
@@ -118,12 +127,20 @@ public class BrowserActivity extends BaseActivity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicInteger blockedCount = new AtomicInteger();
     private final Runnable autoUploadTask = () -> davUpload(true);
+    private final Runnable snapshotHideTask = this::hideSnapshot;
+    private final Runnable clipCheckTask = this::checkClipboardLink;
+    private final Runnable clipTipTimeout = this::removeClipTip;
+
+    private View clipTip;
+    private String lastClipUrl = "";
 
     private String currentUrl = "";
     private String currentTitle = "";
     private boolean markMode;
     private boolean incognito;
     private boolean autoHidden;
+    /** 返回/前进时若胶囊是滑动隐藏的，新页面加载后继续保持隐藏。 */
+    private boolean keepBarsHiddenOnNextPage;
     private boolean immersive;
     private boolean lastNightMode;
     private String lastClosedUrl = "";
@@ -252,6 +269,7 @@ public class BrowserActivity extends BaseActivity {
         fullscreen = findViewById(R.id.lbFullscreen);
         progress = findViewById(R.id.lbProgress);
         videoBadge = findViewById(R.id.lbVideoBadge);
+        backSnapshot = findViewById(R.id.lbSnapshot);
         address = findViewById(R.id.lbAddress);
         webRadiusPx = 0;
         handle.setOnClickListener(v -> {
@@ -562,7 +580,7 @@ public class BrowserActivity extends BaseActivity {
                 break;
             case "back":
                 if (web.canGoBack()) {
-                    web.goBack();
+                    goBackWithSnapshot();
                 }
                 break;
             case "forward":
@@ -843,11 +861,21 @@ public class BrowserActivity extends BaseActivity {
                         }
                         fired = true;
                         if (fromLeft && dx > 0) {
+                            // 全屏 / 手动隐藏时，本次边缘手势先唤醒顶栏底栏；滑动自动隐藏则直接后退
+                            if (immersive || (store.hideTop() && store.hideBottom())) {
+                                restoreBarsFromGesture();
+                                return false;
+                            }
                             if (web != null && web.canGoBack()) {
-                                web.goBack();
+                                goBackWithSnapshot();
                             }
                         } else if (fromRight && dx < 0) {
+                            if (immersive || (store.hideTop() && store.hideBottom())) {
+                                restoreBarsFromGesture();
+                                return false;
+                            }
                             if (web != null && web.canGoForward()) {
+                                keepBarsHiddenOnNextPage = autoHidden;
                                 web.goForward();
                             }
                         }
@@ -863,10 +891,213 @@ public class BrowserActivity extends BaseActivity {
         });
     }
 
+    /** 边缘手势唤醒胶囊：全屏先退出全屏，手动隐藏则恢复显示；滑动自动隐藏不拦截。 */
+    private void restoreBarsFromGesture() {
+        if (immersive) {
+            setFullscreenMode(false);
+            return;
+        }
+        if (store.hideTop() && store.hideBottom()) {
+            store.setHideTop(false);
+            store.setHideBottom(false);
+        }
+        autoHidden = false;
+        applyBarSettings();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode()) {
+            return;
+        }
+        // 回到前台时检查剪贴板里是否有可打开的链接
+        main.removeCallbacks(clipCheckTask);
+        main.postDelayed(clipCheckTask, 600);
+    }
+
+    /** 读取剪贴板，识别 http(s) 链接或裸域名。 */
+    private String clipboardUrl() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) {
+                return null;
+            }
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return null;
+            }
+            CharSequence cs = clip.getItemAt(0).coerceToText(this);
+            if (cs == null) {
+                return null;
+            }
+            String s = cs.toString().trim();
+            if (s.length() < 4 || s.length() > 2048
+                    || s.indexOf(' ') >= 0 || s.indexOf('\n') >= 0) {
+                return null;
+            }
+            String lower = s.toLowerCase(Locale.US);
+            if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                return s;
+            }
+            if (lower.startsWith("www.")) {
+                return "https://" + s;
+            }
+            if (looksLikeUrl(s) && s.indexOf('/') < 0) {
+                return "https://" + s;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private void checkClipboardLink() {
+        if (store == null || isFinishing()) {
+            return;
+        }
+        String url = clipboardUrl();
+        if (url == null || url.equals(lastClipUrl)) {
+            return;
+        }
+        lastClipUrl = url;
+        if (url.equals(currentUrl)) {
+            return;
+        }
+        showClipTip(url);
+    }
+
+    /** 底部浮出「打开剪贴板链接」提示条。 */
+    private void showClipTip(final String url) {
+        removeClipTip();
+        ViewGroup content = findViewById(R.id.lbContent);
+        if (content == null) {
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setBackground(BrowserUi.fieldBackground(this));
+        int ph = BrowserUi.dp(this, 14);
+        int pv = BrowserUi.dp(this, 6);
+        box.setPadding(ph, pv, BrowserUi.dp(this, 8), pv);
+
+        String show = url.replaceFirst("^https?://", "");
+        if (show.length() > 46) {
+            show = show.substring(0, 43) + "…";
+        }
+        TextView label = BrowserUi.text(this, "打开剪贴板链接：" + show, 12.5f,
+                BrowserUi.primary(this), false);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        box.addView(label, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView open = BrowserUi.text(this, "打开", 13f, BrowserUi.blue(this), true);
+        open.setPadding(BrowserUi.dp(this, 10), BrowserUi.dp(this, 4),
+                BrowserUi.dp(this, 10), BrowserUi.dp(this, 4));
+        open.setOnClickListener(v -> {
+            removeClipTip();
+            loadUrl(url);
+        });
+        box.addView(open);
+
+        TextView close = BrowserUi.text(this, "✕", 14f, BrowserUi.secondary(this), false);
+        close.setPadding(BrowserUi.dp(this, 8), BrowserUi.dp(this, 4),
+                BrowserUi.dp(this, 8), BrowserUi.dp(this, 4));
+        close.setOnClickListener(v -> removeClipTip());
+        box.addView(close);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        lp.leftMargin = BrowserUi.dp(this, 10);
+        lp.rightMargin = BrowserUi.dp(this, 10);
+        lp.bottomMargin = bottomHiddenNow()
+                ? BrowserUi.dp(this, 28) : measuredDockHeight() + BrowserUi.dp(this, 18);
+        content.addView(box, lp);
+        clipTip = box;
+        box.setAlpha(0f);
+        box.animate().alpha(1f).setDuration(180).start();
+        main.postDelayed(clipTipTimeout, 8000);
+    }
+
+    private void removeClipTip() {
+        main.removeCallbacks(clipTipTimeout);
+        if (clipTip == null) {
+            return;
+        }
+        final View v = clipTip;
+        clipTip = null;
+        v.animate().alpha(0f).setDuration(150).withEndAction(() -> {
+            ViewParent parent = v.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(v);
+            }
+        }).start();
+    }
+
     private boolean nightMode() {
         return (getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    // ---------------- 返回快照 ----------------
+
+    /** 返回前截一张当前页面快照盖住 WebView，目标页可见后再淡出，避免返回时白屏重刷。 */
+    private void goBackWithSnapshot() {
+        if (web == null || !web.canGoBack()) {
+            return;
+        }
+        keepBarsHiddenOnNextPage = autoHidden;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || backSnapshot == null
+                || web.getWidth() <= 0 || web.getHeight() <= 0) {
+            web.goBack();
+            return;
+        }
+        try {
+            final Bitmap bmp = Bitmap.createBitmap(web.getWidth(), web.getHeight(),
+                    Bitmap.Config.ARGB_8888);
+            int[] loc = new int[2];
+            web.getLocationInWindow(loc);
+            Rect src = new Rect(loc[0], loc[1],
+                    loc[0] + web.getWidth(), loc[1] + web.getHeight());
+            PixelCopy.request(getWindow(), src, bmp, result -> {
+                if (result == PixelCopy.SUCCESS) {
+                    backSnapshot.animate().cancel();
+                    backSnapshot.setAlpha(1f);
+                    backSnapshot.setImageBitmap(bmp);
+                    backSnapshot.setVisibility(View.VISIBLE);
+                    main.removeCallbacks(snapshotHideTask);
+                    main.postDelayed(snapshotHideTask, 1500);
+                }
+                if (web != null) {
+                    web.goBack();
+                }
+            }, main);
+        } catch (Exception e) {
+            web.goBack();
+        }
+    }
+
+    /** 新页面首帧可见后淡出快照。 */
+    private void hideSnapshot() {
+        main.removeCallbacks(snapshotHideTask);
+        if (backSnapshot == null || backSnapshot.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        backSnapshot.animate().cancel();
+        backSnapshot.animate().alpha(0f).setDuration(150).withEndAction(() -> {
+            if (backSnapshot == null) {
+                return;
+            }
+            backSnapshot.setVisibility(View.GONE);
+            backSnapshot.setImageDrawable(null);
+            backSnapshot.setAlpha(1f);
+        }).start();
     }
 
     private class Client extends WebViewClient {
@@ -895,7 +1126,12 @@ public class BrowserActivity extends BaseActivity {
             currentUrl = url == null ? "" : url;
             currentTitle = "";
             markMode = false;
-            autoHidden = false;
+            if (keepBarsHiddenOnNextPage) {
+                // 返回/前进前胶囊是滑动隐藏的，新页面继续隐藏，滚动上滑再出现
+                keepBarsHiddenOnNextPage = false;
+            } else {
+                autoHidden = false;
+            }
             lastPageScroll = 0;
             applyBarSettings();
             // 加载一开始就铺好状态栏底色，避免先露出液态背景再跳色
@@ -929,6 +1165,7 @@ public class BrowserActivity extends BaseActivity {
             // 首帧可见时主题色已解析，尽量提前取到网页底色
             syncStatusBarTone(view);
             view.evaluateJavascript(WebJs.FIX_VIEWPORT, null);
+            hideSnapshot();
         }
 
         @Override
@@ -945,6 +1182,7 @@ public class BrowserActivity extends BaseActivity {
             }
             updateAddress(currentUrl);
             saveCurrentTab();
+            hideSnapshot();
             if (progress != null) {
                 progress.setVisibility(View.GONE);
             }
@@ -957,6 +1195,7 @@ public class BrowserActivity extends BaseActivity {
                 if (progress != null) {
                     progress.setVisibility(View.GONE);
                 }
+                hideSnapshot();
                 toast("页面加载失败，请检查网络或网址");
             }
         }
@@ -1098,6 +1337,7 @@ public class BrowserActivity extends BaseActivity {
         currentUrl = url;
         address.clearFocus();
         hideKeyboard();
+        hideSnapshot();
         web.loadUrl(url);
     }
 
@@ -1213,8 +1453,8 @@ public class BrowserActivity extends BaseActivity {
         updateBarAlpha();
         updateWebGeometry();
         updateBarVisibility(false);
-        // 全屏模式不显示恢复小横条，按返回键退出
-        handle.setVisibility(!immersive && topHiddenNow() && bottomHiddenNow()
+        // 只有「设置里手动隐藏顶+底栏」才显示恢复小横条；全屏与滑动隐藏都不显示
+        handle.setVisibility(!immersive && store.hideTop() && store.hideBottom()
                 ? View.VISIBLE : View.GONE);
     }
 
@@ -2881,11 +3121,6 @@ public class BrowserActivity extends BaseActivity {
             setFullscreenMode(false);
             return;
         }
-        if (autoHidden) {
-            autoHidden = false;
-            applyBarSettings();
-            return;
-        }
         if (store.hideTop() && store.hideBottom()) {
             store.setHideTop(false);
             store.setHideBottom(false);
@@ -2898,7 +3133,7 @@ public class BrowserActivity extends BaseActivity {
             return;
         }
         if (web != null && web.canGoBack()) {
-            web.goBack();
+            goBackWithSnapshot();
             return;
         }
         if (!isHome()) {
@@ -2910,6 +3145,10 @@ public class BrowserActivity extends BaseActivity {
 
     @Override
     protected void onDestroy() {
+        main.removeCallbacks(snapshotHideTask);
+        main.removeCallbacks(autoUploadTask);
+        main.removeCallbacks(clipCheckTask);
+        main.removeCallbacks(clipTipTimeout);
         if (web != null) {
             if (incognito) {
                 clearPrivateData();

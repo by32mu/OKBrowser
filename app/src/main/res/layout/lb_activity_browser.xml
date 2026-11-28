@@ -31,6 +31,14 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:background="@android:color/transparent" />
+
+            <ImageView
+                android:id="@+id/lbSnapshot"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:contentDescription="页面快照"
+                android:scaleType="fitXY"
+                android:visibility="gone" />
         </FrameLayout>
 
         <FrameLayout
