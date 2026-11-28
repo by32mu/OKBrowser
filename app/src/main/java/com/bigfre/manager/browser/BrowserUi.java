@@ -1,0 +1,302 @@
+package com.bigfre.manager.browser;
+
+import android.app.Dialog;
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import androidx.core.content.ContextCompat;
+
+/** 复刻搞机助手 / 液态记事本的最小 UI 工厂，资源统一 lb_ 前缀，便于整块移植。 */
+public final class BrowserUi {
+
+    private BrowserUi() {
+    }
+
+    /** 弹窗面板底色透明度：跟随胶囊透明度滑块。 */
+    private static int panelAlpha = 255;
+
+    /** 解析昼夜背景图用的 Context（不重建界面切换深浅色时由 Activity 更新）。 */
+    private static Context themeCtx;
+
+    public static void setPanelAlpha(int alpha) {
+        panelAlpha = Math.max(0, Math.min(255, alpha));
+    }
+
+    /** 切换深浅色时替换，保证之后创建的弹窗拿到对应配色的背景图。 */
+    public static void setThemeContext(Context c) {
+        if (c != null) {
+            themeCtx = c;
+        }
+    }
+
+    private static Context surface(Context c) {
+        return themeCtx == null ? c : themeCtx;
+    }
+
+    /** 输入框 / 胶囊底色（按当前深浅色解析，避免复用旧缓存）。 */
+    public static Drawable fieldBackground(Context c) {
+        return surface(c).getDrawable(R.drawable.lb_bg_field);
+    }
+
+    public static int dp(Context c, float v) {
+        return Math.round(v * c.getResources().getDisplayMetrics().density);
+    }
+
+    public static int color(Context c, int id) {
+        return ContextCompat.getColor(c, id);
+    }
+
+    public static int primary(Context c) {
+        return color(c, R.color.lb_text_primary);
+    }
+
+    public static int secondary(Context c) {
+        return color(c, R.color.lb_text_secondary);
+    }
+
+    public static int blue(Context c) {
+        return color(c, R.color.lb_blue);
+    }
+
+    public static int danger(Context c) {
+        return color(c, R.color.lb_danger);
+    }
+
+    public static int icon(Context c) {
+        return color(c, R.color.lb_header_icon);
+    }
+
+    public static TextView text(Context c, CharSequence s, float sp, int color, boolean bold) {
+        TextView t = new TextView(c);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) {
+            t.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+        return t;
+    }
+
+    /** 弹窗标题。 */
+    public static TextView panelTitle(Context c, String s) {
+        TextView t = text(c, s, 17, primary(c), true);
+        t.setPadding(0, 0, 0, dp(c, 8));
+        return t;
+    }
+
+    public static TextView sectionLabel(Context c, String s) {
+        TextView t = text(c, s, 12, secondary(c), false);
+        t.setPadding(dp(c, 4), dp(c, 10), dp(c, 4), dp(c, 2));
+        return t;
+    }
+
+    public static View divider(Context c) {
+        View v = new View(c);
+        v.setBackgroundColor(Color.argb(24, 128, 128, 128));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(c, 0.6f)));
+        lp.leftMargin = dp(c, 6);
+        lp.rightMargin = dp(c, 6);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private static void clickable(Context c, View v, View.OnClickListener click) {
+        if (click == null) {
+            return;
+        }
+        TypedValue attr = new TypedValue();
+        c.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
+        v.setBackgroundResource(attr.resourceId);
+        v.setClickable(true);
+        v.setOnClickListener(click);
+    }
+
+    /** 弹窗内单行条目：标题 + 说明，整行可点。 */
+    public static LinearLayout row(Context c, String title, String subtitle, View.OnClickListener click) {
+        LinearLayout row = new LinearLayout(c);
+        row.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(c, 12);
+        row.setPadding(pad, dp(c, 10), pad, dp(c, 10));
+        row.addView(text(c, title, 15, primary(c), false));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = text(c, subtitle, 11.5f, secondary(c), false);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(c, 3);
+            row.addView(sub, lp);
+        }
+        clickable(c, row, click);
+        return row;
+    }
+
+    /** 弹窗内条目：左侧标题/说明，右侧文字动作。 */
+    public static LinearLayout rowAction(Context c, String title, String subtitle,
+                                         String action, int actionColor, View.OnClickListener onAction) {
+        LinearLayout row = new LinearLayout(c);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = dp(c, 12);
+        row.setPadding(pad, dp(c, 10), pad, dp(c, 10));
+
+        LinearLayout left = new LinearLayout(c);
+        left.setOrientation(LinearLayout.VERTICAL);
+        TextView t = text(c, title, 15, primary(c), false);
+        t.setMaxLines(2);
+        left.addView(t);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = text(c, subtitle, 11.5f, secondary(c), false);
+            sub.setMaxLines(2);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(c, 3);
+            left.addView(sub, lp);
+        }
+        row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView a = text(c, action, 13, actionColor, true);
+        a.setPadding(dp(c, 12), dp(c, 6), dp(c, 2), dp(c, 6));
+        a.setGravity(Gravity.CENTER);
+        clickable(c, a, onAction);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.leftMargin = dp(c, 8);
+        row.addView(a, alp);
+        return row;
+    }
+
+    /** 弹窗底部胶囊按钮。 */
+    public static TextView pill(Context c, String s, int textColor, View.OnClickListener click) {
+        TextView b = text(c, s, 13, textColor, true);
+        b.setBackground(fieldBackground(c));
+        int px = dp(c, 16);
+        int py = dp(c, 8);
+        b.setPadding(px, py, px, py);
+        b.setGravity(Gravity.CENTER);
+        b.setClickable(true);
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    /** 液态玻璃弹窗：圆角面板 + 标题 + 内容区 + 底部按钮区。 */
+    public static final class Panel {
+        public final Dialog dialog;
+        public final LinearLayout root;
+        public final LinearLayout body;
+        public final LinearLayout actions;
+        private final boolean fixedHeight;
+
+        Panel(Context c, String title, boolean fixedHeight) {
+            this.fixedHeight = fixedHeight;
+            dialog = new Dialog(c, R.style.LbDialogGlass);
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+            root = new LinearLayout(c);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setBackground(surface(c).getDrawable(R.drawable.lb_bg_dialog));
+            applyPanelAlpha();
+            int p = dp(c, 18);
+            root.setPadding(p, p, p, dp(c, 12));
+
+            root.addView(panelTitle(c, title));
+
+            body = new LinearLayout(c);
+            body.setOrientation(LinearLayout.VERTICAL);
+            if (fixedHeight) {
+                ScrollView scroll = new ScrollView(c);
+                scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                scroll.addView(body, new ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                root.addView(scroll, lp);
+            } else {
+                root.addView(body, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+
+            actions = new LinearLayout(c);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            actions.setPadding(0, dp(c, 12), 0, 0);
+            root.addView(actions, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        private void applyPanelAlpha() {
+            Drawable bg = root.getBackground();
+            if (bg != null) {
+                bg.mutate().setAlpha(panelAlpha);
+            }
+        }
+
+        /** 滑块拖动时立即同步当前弹窗底色。 */
+        public void setBackgroundAlpha(int alpha) {
+            setPanelAlpha(alpha);
+            applyPanelAlpha();
+        }
+
+        public Panel addAction(String text, int textColor, View.OnClickListener click) {
+            TextView b = pill(actions.getContext(), text, textColor, click);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(actions.getContext(), 8);
+            actions.addView(b, lp);
+            return this;
+        }
+
+        public Panel show() {
+            dialog.setContentView(root);
+            dialog.show();
+            Window w = dialog.getWindow();
+            if (w == null) {
+                return this;
+            }
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            WindowManager.LayoutParams lp = w.getAttributes();
+            Context c = root.getContext();
+            int screenW = c.getResources().getDisplayMetrics().widthPixels;
+            int screenH = c.getResources().getDisplayMetrics().heightPixels;
+            lp.width = Math.min((int) (screenW * 0.88f), dp(c, 400));
+            if (fixedHeight) {
+                // 条目少时窗口收紧，条目多时最多占屏 68% 并在内部滚动
+                int maxH = (int) (screenH * 0.68f);
+                body.measure(View.MeasureSpec.makeMeasureSpec(
+                                Math.max(1, lp.width - dp(c, 36)), View.MeasureSpec.AT_MOST),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                int desired = body.getMeasuredHeight() + dp(c, 132);
+                lp.height = Math.max(dp(c, 220), Math.min(maxH, desired));
+            } else {
+                lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            }
+            w.setAttributes(lp);
+            return this;
+        }
+
+        public void dismiss() {
+            if (dialog.isShowing()) {
+                dialog.dismiss();
+            }
+        }
+    }
+
+    public static Panel panel(Context c, String title) {
+        return new Panel(c, title, false);
+    }
+
+    public static Panel listPanel(Context c, String title) {
+        return new Panel(c, title, true);
+    }
+}

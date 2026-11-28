@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="lb_blue">#6D93F8</color>
+    <color name="lb_blue_dark">#3A5EA8</color>
+    <color name="lb_page_bg">#121317</color>
+    <color name="lb_card_bg">#1C1F24</color>
+    <color name="lb_text_primary">#E6E8EB</color>
+    <color name="lb_text_secondary">#9AA0A8</color>
+    <color name="lb_header_icon">#F2F3F5</color>
+    <color name="lb_divider">#26FFFFFF</color>
+    <color name="lb_ripple">#336D93F8</color>
+    <color name="lb_danger">#FF7A7A</color>
+    <color name="lb_badge">#FF6B6B</color>
+    <color name="lb_accent_soft">#336D93F8</color>
+
+    <color name="lb_bg_top">#0A0A12</color>
+    <color name="lb_bg_bottom">#111426</color>
+    <color name="lb_blob_violet">#7C3AED</color>
+    <color name="lb_blob_blue">#1D4ED8</color>
+    <color name="lb_blob_pink">#BE185D</color>
+    <color name="lb_blob_mint">#0F766E</color>
+
+    <color name="lb_glass_top">#1AFFFFFF</color>
+    <color name="lb_glass_bottom">#1AFFFFFF</color>
+    <color name="lb_glass_stroke">#29FFFFFF</color>
+    <color name="lb_bar_top">#CC17181D</color>
+    <color name="lb_bar_bottom">#D917181D</color>
+    <color name="lb_dock_top">#FF1E2128</color>
+    <color name="lb_dock_bottom">#FF14161C</color>
+    <color name="lb_dock_stroke">#2EFFFFFF</color>
+    <color name="lb_field_top">#FF24272E</color>
+    <color name="lb_field_bottom">#FF1B1E24</color>
+    <color name="lb_field_stroke">#33FFFFFF</color>
+    <color name="lb_dialog_top">#FF20232A</color>
+    <color name="lb_dialog_bottom">#FF15171D</color>
+    <color name="lb_dialog_stroke">#26FFFFFF</color>
+    <color name="lb_handle">#66FFFFFF</color>
+</resources>

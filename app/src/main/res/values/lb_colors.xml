@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 皮肤基础色：与搞机助手保持一致，移植后可直接复用宿主同名色 -->
+    <color name="lb_blue">#4E7CF6</color>
+    <color name="lb_blue_dark">#2F5AD8</color>
+    <color name="lb_page_bg">#F4F6FA</color>
+    <color name="lb_card_bg">#FFFFFF</color>
+    <color name="lb_text_primary">#1F2329</color>
+    <color name="lb_text_secondary">#8A9099</color>
+    <color name="lb_header_icon">#1F2329</color>
+    <color name="lb_divider">#14000000</color>
+    <color name="lb_ripple">#224E7CF6</color>
+    <color name="lb_danger">#E05252</color>
+    <color name="lb_badge">#E05252</color>
+    <color name="lb_accent_soft">#2E4E7CF6</color>
+
+    <!-- 液态背景：基础渐变 + 柔性色团 -->
+    <color name="lb_bg_top">#F8F6FF</color>
+    <color name="lb_bg_bottom">#E9F3FE</color>
+    <color name="lb_blob_violet">#A78BFA</color>
+    <color name="lb_blob_blue">#7CC3FF</color>
+    <color name="lb_blob_pink">#F5A8E8</color>
+    <color name="lb_blob_mint">#7BE7D4</color>
+
+    <!-- 玻璃卡片与悬浮条 -->
+    <color name="lb_glass_top">#F2FFFFFF</color>
+    <color name="lb_glass_bottom">#F2FFFFFF</color>
+    <color name="lb_glass_stroke">#8CFFFFFF</color>
+    <color name="lb_bar_top">#CCFFFFFF</color>
+    <color name="lb_bar_bottom">#D9FFFFFF</color>
+    <color name="lb_dock_top">#FFFFFFFF</color>
+    <color name="lb_dock_bottom">#FFF4F7FE</color>
+    <color name="lb_dock_stroke">#14000000</color>
+    <color name="lb_field_top">#FFFFFFFF</color>
+    <color name="lb_field_bottom">#FFF7F9FF</color>
+    <color name="lb_field_stroke">#14000000</color>
+    <color name="lb_dialog_top">#FFFFFFFF</color>
+    <color name="lb_dialog_bottom">#FFF7F9FF</color>
+    <color name="lb_dialog_stroke">#1F000000</color>
+    <color name="lb_handle">#5C5F6B78</color>
+</resources>

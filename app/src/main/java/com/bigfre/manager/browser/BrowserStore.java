@@ -1,0 +1,690 @@
+package com.bigfre.manager.browser;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** 书签 / 历史 / 偏好存储：全部落在 lb_browser 偏好里，移植时跟随模块走。 */
+public class BrowserStore {
+
+    static final String PREFS = "lb_browser";
+    private static final String KEY_BOOKMARKS = "lb_bookmarks";
+    private static final String KEY_HISTORY = "lb_history";
+    private static final String KEY_UA_MODE = "lb_ua_mode";
+    private static final String KEY_UA_ALLOW = "lb_ua_allow_";
+    private static final String KEY_AUTO_HIDE = "lb_auto_hide";
+    private static final String KEY_HIDE_TOP = "lb_hide_top";
+    private static final String KEY_HIDE_BOTTOM = "lb_hide_bottom";
+    private static final String KEY_BAR_ALPHA = "lb_bar_alpha_v2";
+    private static final String KEY_FLOAT_BARS = "lb_float_bars";
+    private static final String KEY_HOME_URL = "lb_home_url";
+    private static final String KEY_SCRIPTS = "lb_scripts";
+    private static final String KEY_DAV_URL = "lb_dav_url";
+    private static final String KEY_DAV_USER = "lb_dav_user";
+    private static final String KEY_DAV_PASS = "lb_dav_pass";
+    private static final String KEY_DAV_AUTO = "lb_dav_auto";
+    private static final String KEY_ADDRESS_MODE = "lb_address_mode";
+    private static final String KEY_FONT_SIZE = "lb_font_size";
+
+    /** 地址栏显示内容：网址 / 网页名称。 */
+    public static final String ADDRESS_URL = "url";
+    public static final String ADDRESS_TITLE = "title";
+    private static final String KEY_INCOGNITO = "lb_incognito";
+    private static final String KEY_RESTORE_LAST = "lb_restore_last";
+    private static final String KEY_LAST_PAGE = "lb_last_page";
+    private static final String KEY_THEME_MODE = "lb_theme_mode";
+    private static final String KEY_DOCK_ACTIONS = "lb_dock_actions_v2";
+    private static final String KEY_DOCK_COUNT = "lb_dock_count_v2";
+    private static final String KEY_TOP_ACTIONS = "lb_top_actions_v2";
+    private static final String KEY_TOP_PER_SIDE = "lb_top_per_side";
+    private static final String[] DOCK_DEFAULTS = {
+            "back", "incognito", "ua", "downloads", "forward",
+            "menu", "video", "home"
+    };
+    /** 顶栏槽位：0~2 在网页框左侧，3~5 在右侧。 */
+    private static final String[] TOP_DEFAULTS = {
+            "bookmark", "history", "bookmarks",
+            "refresh", "menu", "downloads"
+    };
+
+    /** 深浅色模式：跟随系统 / 浅色 / 深色。 */
+    public static final String THEME_SYSTEM = "system";
+    public static final String THEME_LIGHT = "light";
+    public static final String THEME_DARK = "dark";
+    private static final int HISTORY_MAX = 200;
+
+    public static class Item {
+        public final String url;
+        public final String title;
+        public final long time;
+
+        Item(String url, String title, long time) {
+            this.url = url;
+            this.title = title;
+            this.time = time;
+        }
+    }
+
+    private final SharedPreferences prefs;
+
+    public BrowserStore(Context c) {
+        prefs = c.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public SharedPreferences prefs() {
+        return prefs;
+    }
+
+    private List<Item> read(String key) {
+        List<Item> list = new ArrayList<>();
+        String raw = prefs.getString(key, "");
+        if (raw == null || raw.isEmpty()) {
+            return list;
+        }
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) {
+                    continue;
+                }
+                String url = o.optString("u", "");
+                if (url.isEmpty()) {
+                    continue;
+                }
+                list.add(new Item(url, o.optString("t", url), o.optLong("time", 0)));
+            }
+        } catch (Exception ignored) {
+        }
+        return list;
+    }
+
+    private void write(String key, List<Item> list) {
+        JSONArray arr = new JSONArray();
+        for (Item it : list) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("u", it.url);
+                o.put("t", it.title);
+                o.put("time", it.time);
+                arr.put(o);
+            } catch (Exception ignored) {
+            }
+        }
+        prefs.edit().putString(key, arr.toString()).apply();
+    }
+
+    public List<Item> bookmarks() {
+        return read(KEY_BOOKMARKS);
+    }
+
+    public boolean isBookmarked(String url) {
+        if (url == null) {
+            return false;
+        }
+        for (Item it : bookmarks()) {
+            if (it.url.equals(url)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void addBookmark(String url, String title) {
+        if (url == null || url.isEmpty() || url.startsWith("file:")) {
+            return;
+        }
+        List<Item> list = bookmarks();
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).url.equals(url)) {
+                list.remove(i);
+                break;
+            }
+        }
+        list.add(0, new Item(url, title == null || title.isEmpty() ? url : title,
+                System.currentTimeMillis()));
+        write(KEY_BOOKMARKS, list);
+    }
+
+    public void removeBookmark(String url) {
+        List<Item> list = bookmarks();
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).url.equals(url)) {
+                list.remove(i);
+                break;
+            }
+        }
+        write(KEY_BOOKMARKS, list);
+    }
+
+    public List<Item> history() {
+        return read(KEY_HISTORY);
+    }
+
+    public void addHistory(String url, String title) {
+        if (url == null || url.isEmpty()
+                || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            return;
+        }
+        List<Item> list = history();
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).url.equals(url)) {
+                list.remove(i);
+                break;
+            }
+        }
+        list.add(0, new Item(url, title == null || title.isEmpty() ? url : title,
+                System.currentTimeMillis()));
+        while (list.size() > HISTORY_MAX) {
+            list.remove(list.size() - 1);
+        }
+        write(KEY_HISTORY, list);
+    }
+
+    public void clearHistory() {
+        prefs.edit().remove(KEY_HISTORY).apply();
+    }
+
+    /** 网页模式：手机 / 电脑 / Win Chrome。 */
+    public static final String UA_MOBILE = "mobile";
+    public static final String UA_DESKTOP = "desktop";
+    public static final String UA_WIN_CHROME = "winchrome";
+
+    public String uaMode() {
+        String mode = prefs.getString(KEY_UA_MODE, UA_MOBILE);
+        if (mode == null) {
+            return UA_MOBILE;
+        }
+        return mode;
+    }
+
+    public void setUaMode(String mode) {
+        prefs.edit().putString(KEY_UA_MODE, mode).apply();
+    }
+
+    public boolean uaAllowed(String mode) {
+        return prefs.getBoolean(KEY_UA_ALLOW + mode, true);
+    }
+
+    public void setUaAllowed(String mode, boolean on) {
+        prefs.edit().putBoolean(KEY_UA_ALLOW + mode, on).apply();
+    }
+
+    public int uaAllowedCount() {
+        int n = 0;
+        if (uaAllowed(UA_MOBILE)) {
+            n++;
+        }
+        if (uaAllowed(UA_DESKTOP)) {
+            n++;
+        }
+        if (uaAllowed(UA_WIN_CHROME)) {
+            n++;
+        }
+        return n;
+    }
+
+    public boolean autoHide() {
+        return prefs.getBoolean(KEY_AUTO_HIDE, true);
+    }
+
+    public void setAutoHide(boolean on) {
+        prefs.edit().putBoolean(KEY_AUTO_HIDE, on).apply();
+    }
+
+    public boolean hideTop() {
+        return prefs.getBoolean(KEY_HIDE_TOP, false);
+    }
+
+    public void setHideTop(boolean on) {
+        prefs.edit().putBoolean(KEY_HIDE_TOP, on).apply();
+    }
+
+    public boolean hideBottom() {
+        return prefs.getBoolean(KEY_HIDE_BOTTOM, false);
+    }
+
+    public void setHideBottom(boolean on) {
+        prefs.edit().putBoolean(KEY_HIDE_BOTTOM, on).apply();
+    }
+
+    /** 胶囊不透明度 35~100，默认 90（即透明度 10%）。 */
+    public int barAlpha() {
+        return prefs.getInt(KEY_BAR_ALPHA, 90);
+    }
+
+    public void setBarAlpha(int value) {
+        prefs.edit().putInt(KEY_BAR_ALPHA, Math.max(35, Math.min(100, value))).apply();
+    }
+
+    /** 胶囊悬浮在网页之上（网页满屏），关闭时胶囊占位。 */
+    public boolean floatBars() {
+        return prefs.getBoolean(KEY_FLOAT_BARS, true);
+    }
+
+    public void setFloatBars(boolean on) {
+        prefs.edit().putBoolean(KEY_FLOAT_BARS, on).apply();
+    }
+
+    /** 自定义主页地址，空串表示使用内置主页。 */
+    public String homeUrl() {
+        return prefs.getString(KEY_HOME_URL, "");
+    }
+
+    public void setHomeUrl(String url) {
+        prefs.edit().putString(KEY_HOME_URL, url == null ? "" : url).apply();
+    }
+
+    // ---------------- 油猴脚本 ----------------
+
+    public List<UserScripts.Script> scripts() {
+        List<UserScripts.Script> list = new ArrayList<>();
+        String raw = prefs.getString(KEY_SCRIPTS, "");
+        if (raw == null || raw.isEmpty()) {
+            return list;
+        }
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) {
+                    continue;
+                }
+                UserScripts.Script s = new UserScripts.Script();
+                s.id = o.optString("id", "");
+                s.name = o.optString("name", "未命名脚本");
+                s.code = o.optString("code", "");
+                s.enabled = o.optBoolean("enabled", true);
+                JSONArray m = o.optJSONArray("match");
+                if (m != null) {
+                    for (int j = 0; j < m.length(); j++) {
+                        String v = m.optString(j, "");
+                        if (!v.isEmpty()) {
+                            s.matches.add(v);
+                        }
+                    }
+                }
+                JSONArray ex = o.optJSONArray("exclude");
+                if (ex != null) {
+                    for (int j = 0; j < ex.length(); j++) {
+                        String v = ex.optString(j, "");
+                        if (!v.isEmpty()) {
+                            s.excludes.add(v);
+                        }
+                    }
+                }
+                if (s.matches.isEmpty()) {
+                    s.matches.add("*://*/*");
+                }
+                if (!s.id.isEmpty()) {
+                    list.add(s);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return list;
+    }
+
+    public void saveScripts(List<UserScripts.Script> list) {
+        JSONArray arr = new JSONArray();
+        for (UserScripts.Script s : list) {
+            arr.put(UserScripts.toJson(s));
+        }
+        prefs.edit().putString(KEY_SCRIPTS, arr.toString()).apply();
+    }
+
+    public void addScript(UserScripts.Script s) {
+        List<UserScripts.Script> list = scripts();
+        list.add(0, s);
+        saveScripts(list);
+    }
+
+    public void removeScript(String id) {
+        List<UserScripts.Script> list = scripts();
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id.equals(id)) {
+                list.remove(i);
+                break;
+            }
+        }
+        saveScripts(list);
+    }
+
+    public void setScriptEnabled(String id, boolean on) {
+        List<UserScripts.Script> list = scripts();
+        for (UserScripts.Script s : list) {
+            if (s.id.equals(id)) {
+                s.enabled = on;
+                break;
+            }
+        }
+        saveScripts(list);
+    }
+
+    public int enabledScriptCount() {
+        int n = 0;
+        for (UserScripts.Script s : scripts()) {
+            if (s.enabled) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    // ---------------- WebDAV ----------------
+
+    /** 无痕模式：不记录历史，退出时清理缓存与 Cookie。 */
+    public boolean incognito() {
+        return prefs.getBoolean(KEY_INCOGNITO, false);
+    }
+
+    public void setIncognito(boolean on) {
+        prefs.edit().putBoolean(KEY_INCOGNITO, on).apply();
+    }
+
+    /** 启动时恢复上次关闭的网页。 */
+    public boolean restoreLast() {
+        return prefs.getBoolean(KEY_RESTORE_LAST, false);
+    }
+
+    public void setRestoreLast(boolean on) {
+        prefs.edit().putBoolean(KEY_RESTORE_LAST, on).apply();
+    }
+
+    public String lastPage() {
+        String url = prefs.getString(KEY_LAST_PAGE, "");
+        return url == null ? "" : url;
+    }
+
+    public void setLastPage(String url) {
+        prefs.edit().putString(KEY_LAST_PAGE, url == null ? "" : url).apply();
+    }
+
+    public String themeMode() {
+        String mode = prefs.getString(KEY_THEME_MODE, THEME_SYSTEM);
+        if (THEME_LIGHT.equals(mode) || THEME_DARK.equals(mode)) {
+            return mode;
+        }
+        return THEME_SYSTEM;
+    }
+
+    public void setThemeMode(String mode) {
+        prefs.edit().putString(KEY_THEME_MODE, mode == null ? THEME_SYSTEM : mode).apply();
+    }
+
+    /** 底栏 5 个槽位的功能标识，默认主页/书签/网页切换/视频探测/菜单。 */
+    public String dockAction(int slot) {
+        if (slot < 0 || slot >= DOCK_DEFAULTS.length) {
+            return "menu";
+        }
+        String raw = prefs.getString(KEY_DOCK_ACTIONS, "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                JSONObject o = new JSONObject(raw);
+                String v = o.optString(String.valueOf(slot), "");
+                if (!v.isEmpty()) {
+                    return v;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return DOCK_DEFAULTS[slot];
+    }
+
+    public void setDockAction(int slot, String action) {
+        if (slot < 0 || slot >= DOCK_DEFAULTS.length) {
+            return;
+        }
+        putAction(KEY_DOCK_ACTIONS, slot, action == null ? DOCK_DEFAULTS[slot] : action);
+    }
+
+    /** 底栏按钮数量，默认 5 个，最多 8 个。 */
+    public int dockCount() {
+        return Math.max(3, Math.min(8, prefs.getInt(KEY_DOCK_COUNT, 5)));
+    }
+
+    public void setDockCount(int count) {
+        prefs.edit().putInt(KEY_DOCK_COUNT, Math.max(3, Math.min(8, count))).apply();
+    }
+
+    /** 顶栏左侧两个可自定义按钮，默认收藏本页与历史记录。 */
+    public String topAction(int slot) {
+        if (slot < 0 || slot >= TOP_DEFAULTS.length) {
+            return "menu";
+        }
+        String raw = prefs.getString(KEY_TOP_ACTIONS, "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                String v = new JSONObject(raw).optString(String.valueOf(slot), "");
+                if (!v.isEmpty()) {
+                    return v;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return TOP_DEFAULTS[slot];
+    }
+
+    public void setTopAction(int slot, String action) {
+        if (slot < 0 || slot >= TOP_DEFAULTS.length) {
+            return;
+        }
+        putAction(KEY_TOP_ACTIONS, slot, action == null ? TOP_DEFAULTS[slot] : action);
+    }
+
+    /** 顶栏每侧胶囊数量，0~3，默认每侧 2 个（共 4 个）。 */
+    public int topPerSide() {
+        return Math.max(0, Math.min(3, prefs.getInt(KEY_TOP_PER_SIDE, 2)));
+    }
+
+    public void setTopPerSide(int count) {
+        prefs.edit().putInt(KEY_TOP_PER_SIDE, Math.max(0, Math.min(3, count))).apply();
+    }
+
+    private void putAction(String key, int slot, String action) {
+        JSONObject o = new JSONObject();
+        String raw = prefs.getString(key, "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                o = new JSONObject(raw);
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            o.put(String.valueOf(slot), action);
+        } catch (Exception ignored) {
+        }
+        prefs.edit().putString(key, o.toString()).apply();
+    }
+
+    public String davUrl() {
+        return prefs.getString(KEY_DAV_URL, "");
+    }
+
+    public void setDavUrl(String url) {
+        prefs.edit().putString(KEY_DAV_URL, url == null ? "" : url).apply();
+    }
+
+    public String davUser() {
+        return prefs.getString(KEY_DAV_USER, "");
+    }
+
+    public void setDavUser(String user) {
+        prefs.edit().putString(KEY_DAV_USER, user == null ? "" : user).apply();
+    }
+
+    public String davPass() {
+        return prefs.getString(KEY_DAV_PASS, "");
+    }
+
+    public void setDavPass(String pass) {
+        prefs.edit().putString(KEY_DAV_PASS, pass == null ? "" : pass).apply();
+    }
+
+    /** 自动同步：启动时合并云端数据，书签/历史变化后自动上传。 */
+    public boolean davAuto() {
+        return prefs.getBoolean(KEY_DAV_AUTO, false);
+    }
+
+    public void setDavAuto(boolean on) {
+        prefs.edit().putBoolean(KEY_DAV_AUTO, on).apply();
+    }
+
+    public String addressMode() {
+        return ADDRESS_TITLE.equals(prefs.getString(KEY_ADDRESS_MODE, ADDRESS_URL))
+                ? ADDRESS_TITLE : ADDRESS_URL;
+    }
+
+    public void setAddressMode(String mode) {
+        prefs.edit().putString(KEY_ADDRESS_MODE,
+                ADDRESS_TITLE.equals(mode) ? ADDRESS_TITLE : ADDRESS_URL).apply();
+    }
+
+    /** 网页字体缩放百分比，50~200，默认 100。 */
+    public int fontSize() {
+        return Math.max(50, Math.min(200, prefs.getInt(KEY_FONT_SIZE, 100)));
+    }
+
+    public void setFontSize(int percent) {
+        prefs.edit().putInt(KEY_FONT_SIZE, Math.max(50, Math.min(200, percent))).apply();
+    }
+
+    /** 导出书签、历史、主页与脚本为 JSON，用于 WebDAV 备份。 */
+    public String exportJson() {
+        JSONObject root = new JSONObject();
+        try {
+            root.put("version", 1);
+            root.put("home", homeUrl());
+            root.put("bookmarks", toArray(bookmarks()));
+            root.put("history", toArray(history()));
+            JSONArray arr = new JSONArray();
+            for (UserScripts.Script s : scripts()) {
+                arr.put(UserScripts.toJson(s));
+            }
+            root.put("scripts", arr);
+        } catch (Exception ignored) {
+        }
+        return root.toString();
+    }
+
+    private JSONArray toArray(List<Item> list) {
+        JSONArray arr = new JSONArray();
+        for (Item it : list) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("u", it.url);
+                o.put("t", it.title);
+                o.put("time", it.time);
+                arr.put(o);
+            } catch (Exception ignored) {
+            }
+        }
+        return arr;
+    }
+
+    /** 合并云端备份：书签/历史按地址去重，主页取云端，脚本按名称去重。 */
+    public void importJson(String raw) {
+        try {
+            JSONObject root = new JSONObject(raw);
+            List<Item> remoteBookmarks = parseItems(root.optJSONArray("bookmarks"));
+            List<Item> remoteHistory = parseItems(root.optJSONArray("history"));
+            mergeItems(KEY_BOOKMARKS, remoteBookmarks, false);
+            mergeItems(KEY_HISTORY, remoteHistory, true);
+            String home = root.optString("home", "");
+            if (home != null && !home.isEmpty()) {
+                setHomeUrl(home);
+            }
+            List<UserScripts.Script> local = scripts();
+            JSONArray arr = root.optJSONArray("scripts");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) {
+                        continue;
+                    }
+                    String name = o.optString("name", "");
+                    boolean exists = false;
+                    for (UserScripts.Script s : local) {
+                        if (s.name.equals(name)) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (exists) {
+                        continue;
+                    }
+                    UserScripts.Script s = new UserScripts.Script();
+                    s.id = o.optString("id", "");
+                    s.name = name.isEmpty() ? "未命名脚本" : name;
+                    s.code = o.optString("code", "");
+                    s.enabled = o.optBoolean("enabled", true);
+                    JSONArray m = o.optJSONArray("match");
+                    if (m != null) {
+                        for (int j = 0; j < m.length(); j++) {
+                            String v = m.optString(j, "");
+                            if (!v.isEmpty()) {
+                                s.matches.add(v);
+                            }
+                        }
+                    }
+                    if (s.matches.isEmpty()) {
+                        s.matches.add("*://*/*");
+                    }
+                    if (s.id.isEmpty()) {
+                        s.id = "remote" + i + "_" + Math.abs(s.name.hashCode());
+                    }
+                    local.add(s);
+                }
+                saveScripts(local);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private List<Item> parseItems(JSONArray arr) {
+        List<Item> list = new ArrayList<>();
+        if (arr == null) {
+            return list;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) {
+                continue;
+            }
+            String url = o.optString("u", "");
+            if (url.isEmpty()) {
+                continue;
+            }
+            list.add(new Item(url, o.optString("t", url), o.optLong("time", 0)));
+        }
+        return list;
+    }
+
+    private void mergeItems(String key, List<Item> remote, boolean limitHistory) {
+        List<Item> local = read(key);
+        for (Item it : remote) {
+            boolean exists = false;
+            for (Item l : local) {
+                if (l.url.equals(it.url)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                local.add(it);
+            }
+        }
+        local.sort((a, b) -> Long.compare(b.time, a.time));
+        if (limitHistory) {
+            while (local.size() > HISTORY_MAX) {
+                local.remove(local.size() - 1);
+            }
+        }
+        write(key, local);
+    }
+}

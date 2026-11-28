@@ -1,0 +1,310 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/lbRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <com.bigfre.manager.browser.LiquidBackgroundView
+        android:id="@+id/lbLiquid"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <View
+        android:id="@+id/lbStatusScrim"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_gravity="top" />
+
+    <FrameLayout
+        android:id="@+id/lbContent"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <FrameLayout
+            android:id="@+id/lbWebWrap"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_marginTop="6dp">
+
+            <WebView
+                android:id="@+id/lbWeb"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="@android:color/transparent" />
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/lbTopBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top"
+            android:layout_marginLeft="10dp"
+            android:layout_marginTop="6dp"
+            android:layout_marginRight="10dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <ImageButton
+                    android:id="@+id/lbTopNewTab"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:layout_marginRight="4dp"
+                    android:background="@drawable/lb_bg_circle_ripple"
+                    android:contentDescription="顶栏按钮"
+                    android:padding="8dp"
+                    android:src="@drawable/lb_ic_bookmark_add"
+                    android:tint="@color/lb_header_icon" />
+
+                <ImageButton
+                    android:id="@+id/lbTopBookmark"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:layout_marginRight="4dp"
+                    android:background="@drawable/lb_bg_circle_ripple"
+                    android:contentDescription="顶栏按钮"
+                    android:padding="8dp"
+                    android:src="@drawable/lb_ic_bookmark"
+                    android:tint="@color/lb_header_icon" />
+
+                <ImageButton
+                    android:id="@+id/lbTopHistory"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:layout_marginRight="4dp"
+                    android:background="@drawable/lb_bg_circle_ripple"
+                    android:contentDescription="顶栏按钮"
+                    android:padding="8dp"
+                    android:src="@drawable/lb_ic_history"
+                    android:tint="@color/lb_header_icon" />
+
+                <FrameLayout
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_weight="1">
+
+                    <EditText
+                        android:id="@+id/lbAddress"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/lb_bg_field"
+                        android:gravity="center_vertical"
+                        android:hint="搜索或输入网址"
+                        android:imeOptions="actionGo"
+                        android:importantForAutofill="no"
+                        android:inputType="textUri"
+                        android:maxLines="1"
+                        android:paddingLeft="16dp"
+                        android:paddingRight="16dp"
+                        android:selectAllOnFocus="true"
+                        android:singleLine="true"
+                        android:textColor="@color/lb_text_primary"
+                        android:textColorHint="@color/lb_text_secondary"
+                        android:textSize="13.5sp" />
+
+                    <ProgressBar
+                        android:id="@+id/lbProgress"
+                        style="?android:attr/progressBarStyleHorizontal"
+                        android:layout_width="match_parent"
+                        android:layout_height="2dp"
+                        android:layout_gravity="bottom"
+                        android:layout_marginLeft="14dp"
+                        android:layout_marginRight="14dp"
+                        android:layout_marginBottom="3dp"
+                        android:max="100"
+                        android:progressBackgroundTint="@android:color/transparent"
+                        android:progressTint="@color/lb_blue"
+                        android:visibility="gone" />
+                </FrameLayout>
+
+                <ImageButton
+                    android:id="@+id/lbRefresh"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:layout_marginLeft="4dp"
+                    android:background="@drawable/lb_bg_circle_ripple"
+                    android:contentDescription="刷新"
+                    android:padding="9dp"
+                    android:src="@drawable/lb_ic_refresh"
+                    android:tint="@color/lb_header_icon" />
+
+                <ImageButton
+                    android:id="@+id/lbMenu"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:layout_marginLeft="4dp"
+                    android:background="@drawable/lb_bg_circle_ripple"
+                    android:contentDescription="菜单"
+                    android:padding="9dp"
+                    android:src="@drawable/lb_ic_menu"
+                    android:tint="@color/lb_header_icon" />
+
+                <ImageButton
+                    android:id="@+id/lbTopRight3"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:layout_marginLeft="4dp"
+                    android:background="@drawable/lb_bg_circle_ripple"
+                    android:contentDescription="顶栏按钮"
+                    android:padding="8dp"
+                    android:src="@drawable/lb_ic_download"
+                    android:tint="@color/lb_header_icon"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/lbDockHost"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="8dp">
+
+            <LinearLayout
+                android:id="@+id/lbDock"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/lb_bg_dock"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingLeft="5dp"
+                android:paddingTop="4dp"
+                android:paddingRight="5dp"
+                android:paddingBottom="4dp">
+
+                <ImageButton
+                    android:id="@+id/lbDockHome"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="底栏按钮"
+                    android:padding="13dp"
+                    android:src="@drawable/lb_ic_back"
+                    android:tint="@color/lb_header_icon" />
+
+                <ImageButton
+                    android:id="@+id/lbDockBookmark"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="底栏按钮"
+                    android:padding="13dp"
+                    android:src="@drawable/lb_ic_incognito"
+                    android:tint="@color/lb_header_icon" />
+
+                <ImageButton
+                    android:id="@+id/lbDockUa"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="网页切换"
+                    android:padding="13dp"
+                    android:src="@drawable/lb_ic_phone"
+                    android:tint="@color/lb_header_icon" />
+
+                <FrameLayout
+                    android:layout_width="50dp"
+                    android:layout_height="50dp">
+
+                    <ImageButton
+                        android:id="@+id/lbDockVideo"
+                        android:layout_width="50dp"
+                        android:layout_height="50dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="底栏按钮"
+                        android:padding="13dp"
+                        android:src="@drawable/lb_ic_download"
+                        android:tint="@color/lb_header_icon" />
+
+                    <TextView
+                        android:id="@+id/lbVideoBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="16dp"
+                        android:layout_gravity="top|end"
+                        android:layout_marginTop="6dp"
+                        android:layout_marginRight="7dp"
+                        android:background="@drawable/lb_bg_badge"
+                        android:gravity="center"
+                        android:minWidth="16dp"
+                        android:paddingLeft="4dp"
+                        android:paddingRight="4dp"
+                        android:textColor="#FFFFFF"
+                        android:textSize="10sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+                </FrameLayout>
+
+                <ImageButton
+                    android:id="@+id/lbDockMark"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="底栏按钮"
+                    android:padding="13dp"
+                    android:src="@drawable/lb_ic_forward"
+                    android:tint="@color/lb_header_icon" />
+
+                <ImageButton
+                    android:id="@+id/lbDockExtra1"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="底栏按钮"
+                    android:padding="13dp"
+                    android:src="@drawable/lb_ic_menu"
+                    android:tint="@color/lb_header_icon"
+                    android:visibility="gone" />
+
+                <ImageButton
+                    android:id="@+id/lbDockExtra2"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="底栏按钮"
+                    android:padding="13dp"
+                    android:src="@drawable/lb_ic_menu"
+                    android:tint="@color/lb_header_icon"
+                    android:visibility="gone" />
+
+                <ImageButton
+                    android:id="@+id/lbDockExtra3"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="底栏按钮"
+                    android:padding="13dp"
+                    android:src="@drawable/lb_ic_menu"
+                    android:tint="@color/lb_header_icon"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/lbHandle"
+            android:layout_width="72dp"
+            android:layout_height="34dp"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="12dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="显示胶囊"
+            android:visibility="gone">
+
+            <View
+                android:layout_width="44dp"
+                android:layout_height="5dp"
+                android:layout_gravity="center"
+                android:background="@drawable/lb_bg_handle" />
+        </FrameLayout>
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/lbFullscreen"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF000000"
+        android:visibility="gone" />
+</FrameLayout>

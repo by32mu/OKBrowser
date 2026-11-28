@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LiquidBrowser" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/lb_blue</item>
+        <item name="colorPrimaryDark">@color/lb_blue_dark</item>
+        <item name="colorAccent">@color/lb_blue</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowBackground">@color/lb_page_bg</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+
+    <!-- 液态玻璃弹窗：窗口全透明，圆角与底色由内容面板负责 -->
+    <style name="LbDialogGlass" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:backgroundDimAmount">0.28</item>
+        <item name="android:windowMinWidthMajor">88%</item>
+        <item name="android:windowMinWidthMinor">88%</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>
