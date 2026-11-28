@@ -63,6 +63,10 @@ public final class Downloader {
         public long size;
         public Uri uri;
         public File file;
+        /** 下载中暂停；false 表示继续。 */
+        public volatile boolean paused;
+        /** 删除任务时置位，下载线程据此停止。 */
+        public volatile boolean cancelled;
 
         Item(String name, String url, long time) {
             this.name = name;
@@ -78,6 +82,26 @@ public final class Downloader {
     public static List<Item> items() {
         synchronized (ITEMS) {
             return new ArrayList<>(ITEMS);
+        }
+    }
+
+    /** 暂停 / 继续内置下载。 */
+    public static void setPaused(Item it, boolean paused) {
+        if (it == null || it.cancelled) {
+            return;
+        }
+        it.paused = paused;
+        it.status = paused ? "已暂停" : "进行中";
+    }
+
+    /** 删除任务：从列表移除并通知下载线程停止。 */
+    public static void removeItem(Item it) {
+        if (it == null) {
+            return;
+        }
+        it.cancelled = true;
+        synchronized (ITEMS) {
+            ITEMS.remove(it);
         }
     }
 
@@ -212,12 +236,48 @@ public final class Downloader {
         downloadDirectNamed(c, url, pageUrl, fileName(url, title, extOf(url)));
     }
 
+    /** 内置下载回调，全部回到主线程。 */
+    public interface Listener {
+        void onProgress(int pct, long done, long total);
+
+        void onDone(Item item);
+
+        void onFail(String msg);
+    }
+
+    private static void postProgress(final Listener l, final int pct,
+                                     final long done, final long total) {
+        if (l != null) {
+            MAIN.post(() -> l.onProgress(pct, done, total));
+        }
+    }
+
+    private static void postDone(final Listener l, final Item item) {
+        if (l != null) {
+            MAIN.post(() -> l.onDone(item));
+        }
+    }
+
+    private static void postFail(final Listener l, final String msg) {
+        if (l != null) {
+            MAIN.post(() -> l.onFail(msg));
+        }
+    }
+
     /** 内置下载（文件名已确定）。 */
     public static void downloadDirectNamed(Context c, String url, String pageUrl, final String name) {
+        downloadDirectNamed(c, url, pageUrl, name, null);
+    }
+
+    /** 内置下载（文件名已确定），可带进度回调用于界面展示。 */
+    public static void downloadDirectNamed(Context c, String url, String pageUrl,
+                                           final String name, final Listener listener) {
         final Context app = c.getApplicationContext();
         final Item item = new Item(name, url, System.currentTimeMillis());
         remember(item);
-        toast(c, "开始内置下载：" + name);
+        if (listener == null) {
+            toast(c, "开始内置下载：" + name);
+        }
         POOL.execute(() -> {
             OutputStream out = null;
             Uri pendingUri = null;
@@ -270,11 +330,25 @@ public final class Downloader {
                     throw new IOException("无法写入下载目录");
                 }
                 notifyProgress(app, name, -1);
+                postProgress(listener, -1, 0, -1);
                 InputStream in = conn.getInputStream();
                 byte[] buf = new byte[16384];
                 int lastPct = -1;
-                int n;
-                while ((n = in.read(buf)) > 0) {
+                while (!item.cancelled) {
+                    // 暂停时不读取网络，避免继续消耗流量
+                    while (item.paused && !item.cancelled) {
+                        try {
+                            Thread.sleep(120);
+                        } catch (InterruptedException ignored) {
+                        }
+                    }
+                    if (item.cancelled) {
+                        break;
+                    }
+                    int n = in.read(buf);
+                    if (n <= 0) {
+                        break;
+                    }
                     out.write(buf, 0, n);
                     done += n;
                     item.size = done;
@@ -284,10 +358,30 @@ public final class Downloader {
                             lastPct = pct;
                             item.progress = pct;
                             notifyProgress(app, name, pct);
+                            postProgress(listener, pct, done, total);
                         }
                     }
                 }
                 in.close();
+                if (item.cancelled) {
+                    // 用户删除任务：清理未完成的文件，不再提示
+                    try {
+                        out.close();
+                    } catch (IOException ignored) {
+                    }
+                    if (pendingUri != null) {
+                        try {
+                            app.getContentResolver().delete(pendingUri, null, null);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (legacyFile != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        legacyFile.delete();
+                    }
+                    item.status = "已删除";
+                    return;
+                }
                 out.flush();
                 out.close();
                 out = null;
@@ -305,7 +399,10 @@ public final class Downloader {
                 item.uri = pendingUri;
                 item.file = legacyFile;
                 notifyDone(app, name);
-                toastOnMain(app, "已下载：Download/" + SUB_DIR + "/" + name);
+                if (listener == null) {
+                    toastOnMain(app, "已下载：Download/" + SUB_DIR + "/" + name);
+                }
+                postDone(listener, item);
             } catch (Exception e) {
                 item.status = "失败";
                 if (out != null) {
@@ -321,7 +418,11 @@ public final class Downloader {
                     }
                 }
                 notifyFail(app, name);
-                toastOnMain(app, "下载失败：" + messageOf(e));
+                final String msg = messageOf(e);
+                if (listener == null) {
+                    toastOnMain(app, "下载失败：" + msg);
+                }
+                postFail(listener, msg);
             }
         });
     }

@@ -23,6 +23,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.Rational;
@@ -30,6 +31,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.animation.AccelerateInterpolator;
@@ -139,7 +141,7 @@ public class BrowserActivity extends BaseActivity {
     private final Runnable clipTipTimeout = this::removeClipTip;
 
     private View clipTip;
-    private String lastClipUrl = "";
+    private String lastClipText = "";
 
     private String currentUrl = "";
     private String currentTitle = "";
@@ -309,9 +311,20 @@ public class BrowserActivity extends BaseActivity {
             return false;
         });
         address.setOnFocusChangeListener((v, hasFocus) -> {
-            if (hasFocus && autoHidden) {
+            if (!hasFocus) {
+                return;
+            }
+            if (autoHidden) {
                 autoHidden = false;
                 applyBarSettings();
+            }
+            // 未聚焦时网址只展示开头，聚焦编辑时还原完整地址
+            if (BrowserStore.ADDRESS_URL.equals(store.addressMode()) && !isHome()) {
+                String full = currentUrl == null ? "" : currentUrl;
+                if (!full.isEmpty() && !full.equals(address.getText().toString())) {
+                    address.setText(full);
+                    address.post(() -> address.setSelection(0, address.getText().length()));
+                }
             }
         });
         // 菜单没有默认占用底栏槽位，长按地址栏也能打开设置页
@@ -322,6 +335,12 @@ public class BrowserActivity extends BaseActivity {
         });
 
         videoBadge.setOnClickListener(v -> showMedia());
+        // 地址栏宽度确定后按真实宽度重新截断网址
+        address.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if ((r - l) != (or - ol)) {
+                updateAddress(currentUrl);
+            }
+        });
         setupDockButtons();
         // 底栏宽度变化时，顶栏按「底栏宽 + 顶栏胶囊数」重新对齐
         dock.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateTopBarWidth());
@@ -943,8 +962,8 @@ public class BrowserActivity extends BaseActivity {
         main.postDelayed(clipCheckTask, 600);
     }
 
-    /** 读取剪贴板，识别 http(s) 链接或裸域名。 */
-    private String clipboardUrl() {
+    /** 读取剪贴板文本：单行、长度合理才返回。 */
+    private String clipboardText() {
         try {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm == null || !cm.hasPrimaryClip()) {
@@ -959,47 +978,78 @@ public class BrowserActivity extends BaseActivity {
                 return null;
             }
             String s = cs.toString().trim();
-            if (s.length() < 4 || s.length() > 2048
-                    || s.indexOf(' ') >= 0 || s.indexOf('\n') >= 0) {
+            if (s.isEmpty() || s.length() > 1200
+                    || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) {
                 return null;
             }
-            String lower = s.toLowerCase(Locale.US);
-            if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                return s;
-            }
-            if (lower.startsWith("www.")) {
-                return "https://" + s;
-            }
-            if (looksLikeUrl(s) && s.indexOf('/') < 0) {
-                return "https://" + s;
-            }
+            return s;
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    /** 文本若是可访问的网页链接则返回补全后的地址，否则返回 null。 */
+    private String asWebLink(String s) {
+        if (s == null) {
+            return null;
+        }
+        String v = s.trim();
+        if (v.length() < 4 || v.indexOf(' ') >= 0) {
+            return null;
+        }
+        String lower = v.toLowerCase(Locale.US);
+        String url;
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            url = v;
+        } else if (lower.startsWith("www.")) {
+            url = "https://" + v;
+        } else if (looksLikeUrl(v) && v.indexOf('/') < 0) {
+            url = "https://" + v;
+        } else {
+            return null;
+        }
+        try {
+            String host = Uri.parse(url).getHost();
+            if (host == null || host.isEmpty()) {
+                return null;
+            }
+            if (!host.contains(".") && !"localhost".equals(host)) {
+                return null;
+            }
+            return url;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private void checkClipboardLink() {
         if (store == null || isFinishing()) {
             return;
         }
-        String url = clipboardUrl();
-        if (url == null || url.equals(lastClipUrl)) {
+        if (!store.clipTip()) {
+            removeClipTip();
             return;
         }
-        lastClipUrl = url;
-        if (url.equals(currentUrl)) {
+        String text = clipboardText();
+        if (text == null || text.equals(lastClipText)) {
             return;
         }
-        showClipTip(url);
+        String url = asWebLink(text);
+        lastClipText = text;
+        if (url != null && url.equals(currentUrl)) {
+            return;
+        }
+        showClipTip(text, url);
     }
 
-    /** 底部浮出「打开剪贴板链接」提示条。 */
-    private void showClipTip(final String url) {
+    /** 底部浮出提示条：链接可直接打开，纯文字可直接搜索。 */
+    private void showClipTip(final String text, final String url) {
         removeClipTip();
         ViewGroup content = findViewById(R.id.lbContent);
         if (content == null) {
             return;
         }
+        final boolean isLink = url != null;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
@@ -1008,23 +1058,29 @@ public class BrowserActivity extends BaseActivity {
         int pv = BrowserUi.dp(this, 6);
         box.setPadding(ph, pv, BrowserUi.dp(this, 8), pv);
 
-        String show = url.replaceFirst("^https?://", "");
+        String show = isLink ? url.replaceFirst("^https?://", "") : text;
         if (show.length() > 46) {
             show = show.substring(0, 43) + "…";
         }
-        TextView label = BrowserUi.text(this, "打开剪贴板链接：" + show, 12.5f,
+        TextView label = BrowserUi.text(this,
+                (isLink ? "打开剪贴板链接：" : "搜索剪贴板内容：") + show, 12.5f,
                 BrowserUi.primary(this), false);
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         box.addView(label, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView open = BrowserUi.text(this, "打开", 13f, BrowserUi.blue(this), true);
+        TextView open = BrowserUi.text(this, isLink ? "打开" : "搜索", 13f,
+                BrowserUi.blue(this), true);
         open.setPadding(BrowserUi.dp(this, 10), BrowserUi.dp(this, 4),
                 BrowserUi.dp(this, 10), BrowserUi.dp(this, 4));
         open.setOnClickListener(v -> {
             removeClipTip();
-            loadUrl(url);
+            if (isLink) {
+                loadUrl(url);
+            } else {
+                openUrlInNewPage(SEARCH_BING + Uri.encode(text));
+            }
         });
         box.addView(open);
 
@@ -1625,9 +1681,38 @@ public class BrowserActivity extends BaseActivity {
         if (BrowserStore.ADDRESS_TITLE.equals(store.addressMode())
                 && currentTitle != null && !currentTitle.isEmpty()) {
             text = currentTitle;
+        } else {
+            // 网址模式只显示开头（域名），超长时截断尾部
+            text = headOfUrl(text);
         }
         address.setText(text);
-        address.setSelection(address.getText().length());
+        // 停在开头，避免单行输入框自动滚动到尾部
+        address.setSelection(0);
+    }
+
+    /** 从网址开头显示（保留 http 等协议头），按输入框实际宽度截断尾部并加省略号。 */
+    private String headOfUrl(String url) {
+        String show = url == null ? "" : url;
+        if (show.isEmpty()) {
+            return show;
+        }
+        TextPaint tp = address.getPaint();
+        int avail = address.getWidth() - address.getPaddingLeft() - address.getPaddingRight();
+        if (avail <= 0) {
+            avail = getResources().getDisplayMetrics().widthPixels - BrowserUi.dp(this, 210);
+        }
+        if (avail <= 0 || tp.measureText(show) <= avail) {
+            return show;
+        }
+        float limit = avail - tp.measureText("…");
+        if (limit <= 0) {
+            return "…";
+        }
+        int n = tp.breakText(show, true, limit, null);
+        if (n <= 0) {
+            return "…";
+        }
+        return show.substring(0, n) + "…";
     }
 
     private void hideKeyboard() {
@@ -2352,6 +2437,18 @@ public class BrowserActivity extends BaseActivity {
             p.dismiss();
             showDownloadModePanel();
         }));
+        p.body.addView(BrowserUi.rowAction(this, "地址栏显示",
+                "网址显示链接开头，网页名称显示标题（如“百度”）",
+                BrowserStore.ADDRESS_TITLE.equals(store.addressMode()) ? "网页名称" : "网址",
+                BrowserUi.blue(this), v -> {
+                    boolean toTitle = !BrowserStore.ADDRESS_TITLE.equals(store.addressMode());
+                    store.setAddressMode(toTitle
+                            ? BrowserStore.ADDRESS_TITLE : BrowserStore.ADDRESS_URL);
+                    address.clearFocus();
+                    updateAddress(currentUrl);
+                    toast(toTitle ? "地址栏显示网页名称" : "地址栏显示网址");
+                    p.dismiss();
+                }));
         p.body.addView(BrowserUi.divider(this));
         final boolean bookmarked = store.isBookmarked(currentUrl);
         p.body.addView(BrowserUi.row(this, bookmarked ? "取消收藏" : "收藏本页",
@@ -2400,6 +2497,17 @@ public class BrowserActivity extends BaseActivity {
                 store.restoreLast() ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
                     store.setRestoreLast(!store.restoreLast());
                     toast(store.restoreLast() ? "已开启，下次启动回到上次网页" : "已关闭");
+                    p.dismiss();
+                }));
+        p.body.addView(BrowserUi.rowAction(this, "复制链接提示",
+                "复制链接后提示打开，复制文字后提示搜索",
+                store.clipTip() ? "已开启" : "已关闭",
+                store.clipTip() ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
+                    store.setClipTip(!store.clipTip());
+                    if (!store.clipTip()) {
+                        removeClipTip();
+                    }
+                    toast(store.clipTip() ? "已开启复制提示" : "已关闭复制提示");
                     p.dismiss();
                 }));
         p.body.addView(BrowserUi.divider(this));
@@ -3254,7 +3362,311 @@ public class BrowserActivity extends BaseActivity {
         if (BrowserStore.DOWNLOAD_SYSTEM.equals(store.downloadMode())) {
             Downloader.enqueueDirectNamed(this, url, currentUrl, name);
         } else {
-            Downloader.downloadDirectNamed(this, url, currentUrl, name);
+            startInternalDownload(url, name);
+        }
+    }
+
+    // ---------------- 内置下载进度界面 ----------------
+
+    private DownloadJob activeJob;
+
+    private boolean alive() {
+        return !isFinishing() && !isDestroyed();
+    }
+
+    /** 内置下载：先弹液态进度弹窗，可最小化为可拖动的悬浮胶囊。 */
+    private void startInternalDownload(final String url, final String name) {
+        final DownloadJob job = new DownloadJob(name);
+        activeJob = job;
+        job.show();
+        Downloader.downloadDirectNamed(this, url, currentUrl, name, new Downloader.Listener() {
+            @Override
+            public void onProgress(int pct, long done, long total) {
+                if (alive()) {
+                    job.progress(pct, done, total);
+                }
+            }
+
+            @Override
+            public void onDone(Downloader.Item item) {
+                if (activeJob == job) {
+                    activeJob = null;
+                }
+                if (alive()) {
+                    job.done(item);
+                }
+            }
+
+            @Override
+            public void onFail(String msg) {
+                if (activeJob == job) {
+                    activeJob = null;
+                }
+                if (alive()) {
+                    job.fail(msg);
+                }
+            }
+        });
+    }
+
+    /** 单个内置下载的进度弹窗 / 悬浮胶囊 / 完成提示。 */
+    private final class DownloadJob {
+        final String name;
+        BrowserUi.Panel panel;
+        ProgressBar bar;
+        TextView state;
+        View capsule;
+        TextView capsuleLabel;
+        int lastPct = -1;
+        long done;
+        long total;
+
+        DownloadJob(String name) {
+            this.name = name;
+        }
+
+        /** 从胶囊回到进度弹窗：按当前进度重建弹窗。 */
+        void openPanel() {
+            removeCapsule();
+            show();
+        }
+
+        void show() {
+            if (panel != null) {
+                panel.dismiss();
+                panel = null;
+            }
+            BrowserUi.Panel p = BrowserUi.panel(BrowserActivity.this, "正在下载");
+            p.body.addView(BrowserUi.row(BrowserActivity.this, name,
+                    "保存到 Download/" + Downloader.downloadDirName(), null));
+            bar = new ProgressBar(BrowserActivity.this, null,
+                    android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);
+            bar.setProgress(0);
+            bar.setProgressTintList(ColorStateList.valueOf(BrowserUi.blue(BrowserActivity.this)));
+            bar.setProgressBackgroundTintList(ColorStateList.valueOf(
+                    Color.argb(40, 128, 128, 128)));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, BrowserUi.dp(BrowserActivity.this, 6));
+            blp.topMargin = BrowserUi.dp(BrowserActivity.this, 10);
+            blp.leftMargin = BrowserUi.dp(BrowserActivity.this, 4);
+            blp.rightMargin = BrowserUi.dp(BrowserActivity.this, 4);
+            p.body.addView(bar, blp);
+            state = BrowserUi.text(BrowserActivity.this, "准备中…", 12.5f,
+                    BrowserUi.secondary(BrowserActivity.this), false);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            slp.topMargin = BrowserUi.dp(BrowserActivity.this, 6);
+            slp.leftMargin = BrowserUi.dp(BrowserActivity.this, 4);
+            p.body.addView(state, slp);
+
+            p.addAction("最小化", BrowserUi.blue(BrowserActivity.this), v -> {
+                p.dismiss();
+                panel = null;
+                showCapsule();
+            });
+            p.addAction("后台下载", BrowserUi.secondary(BrowserActivity.this), v -> {
+                p.dismiss();
+                panel = null;
+                removeCapsule();
+            });
+            panel = p;
+            p.show();
+            // 从胶囊返回时直接显示当前进度
+            progress(lastPct, done, total);
+        }
+
+        void progress(int pct, long done, long totalBytes) {
+            this.done = done;
+            if (totalBytes > 0) {
+                total = totalBytes;
+            }
+            if (pct < 0) {
+                if (bar != null) {
+                    bar.setIndeterminate(true);
+                    bar.setProgress(0);
+                }
+                if (state != null) {
+                    state.setText(done > 0 ? "已下载 " + sizeText(done) : "准备中…");
+                }
+                if (capsuleLabel != null) {
+                    capsuleLabel.setText(capsuleText(-1));
+                }
+                return;
+            }
+            lastPct = pct;
+            if (bar != null) {
+                bar.setIndeterminate(false);
+                bar.setProgress(pct);
+            }
+            if (state != null) {
+                String size = sizeText(done) + (total > 0 ? " / " + sizeText(total) : "");
+                state.setText(pct + "%   " + size);
+            }
+            if (capsuleLabel != null) {
+                capsuleLabel.setText(capsuleText(pct));
+            }
+        }
+
+        String capsuleText(int pct) {
+            String n = name.length() > 14 ? name.substring(0, 13) + "…" : name;
+            return pct >= 0 ? n + "  " + pct + "%" : n + "  下载中";
+        }
+
+        /** 最小化后在网页上悬浮一个可拖动的进度胶囊。 */
+        void showCapsule() {
+            removeCapsule();
+            ViewGroup content = findViewById(R.id.lbContent);
+            if (content == null) {
+                return;
+            }
+            LinearLayout box = new LinearLayout(BrowserActivity.this);
+            box.setOrientation(LinearLayout.HORIZONTAL);
+            box.setGravity(Gravity.CENTER_VERTICAL);
+            box.setBackground(BrowserUi.fieldBackground(BrowserActivity.this));
+            int ph = BrowserUi.dp(BrowserActivity.this, 12);
+            int pv = BrowserUi.dp(BrowserActivity.this, 7);
+            box.setPadding(ph, pv, ph, pv);
+            box.addView(BrowserUi.text(BrowserActivity.this, "↓", 14,
+                    BrowserUi.blue(BrowserActivity.this), true));
+            capsuleLabel = BrowserUi.text(BrowserActivity.this, capsuleText(lastPct), 12.5f,
+                    BrowserUi.primary(BrowserActivity.this), false);
+            capsuleLabel.setSingleLine(true);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            llp.leftMargin = BrowserUi.dp(BrowserActivity.this, 6);
+            box.addView(capsuleLabel, llp);
+
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.TOP | Gravity.END;
+            lp.topMargin = BrowserUi.dp(BrowserActivity.this, 130);
+            lp.rightMargin = BrowserUi.dp(BrowserActivity.this, 12);
+            content.addView(box, lp);
+            capsule = box;
+            attachCapsuleDrag(content, box);
+            box.setOnClickListener(v -> openPanel());
+            box.setAlpha(0f);
+            box.animate().alpha(1f).setDuration(180).start();
+        }
+
+        /** 胶囊可拖动，限制在网页区域内；轻点回到下载进度弹窗。 */
+        void attachCapsuleDrag(final ViewGroup content, final View box) {
+            final int slop = ViewConfiguration.get(BrowserActivity.this).getScaledTouchSlop();
+            box.setOnTouchListener(new View.OnTouchListener() {
+                float downX;
+                float downY;
+                float startTx;
+                float startTy;
+                boolean moved;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    switch (e.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downX = e.getRawX();
+                            downY = e.getRawY();
+                            startTx = v.getTranslationX();
+                            startTy = v.getTranslationY();
+                            moved = false;
+                            return true;
+                        case MotionEvent.ACTION_MOVE: {
+                            float dx = e.getRawX() - downX;
+                            float dy = e.getRawY() - downY;
+                            if (!moved && Math.abs(dx) < slop && Math.abs(dy) < slop) {
+                                return true;
+                            }
+                            moved = true;
+                            float nx = startTx + dx;
+                            float ny = startTy + dy;
+                            int gap = BrowserUi.dp(BrowserActivity.this, 4);
+                            int maxLeft = Math.max(0, content.getWidth() - v.getWidth() - gap);
+                            int maxTop = Math.max(0, content.getHeight() - v.getHeight() - gap);
+                            float left = v.getLeft() + nx;
+                            float top = v.getTop() + ny;
+                            if (left < 0) {
+                                nx -= left;
+                            } else if (left > maxLeft) {
+                                nx -= (left - maxLeft);
+                            }
+                            if (top < 0) {
+                                ny -= top;
+                            } else if (top > maxTop) {
+                                ny -= (top - maxTop);
+                            }
+                            v.setTranslationX(nx);
+                            v.setTranslationY(ny);
+                            return true;
+                        }
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL:
+                            if (!moved) {
+                                v.performClick();
+                            }
+                            return true;
+                        default:
+                            return false;
+                    }
+                }
+            });
+        }
+
+        void removeCapsule() {
+            if (capsule == null) {
+                return;
+            }
+            final View v = capsule;
+            capsule = null;
+            capsuleLabel = null;
+            ViewParent parent = v.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(v);
+            }
+        }
+
+        void done(Downloader.Item item) {
+            if (panel != null) {
+                panel.dismiss();
+                panel = null;
+            }
+            removeCapsule();
+            if (!alive()) {
+                return;
+            }
+            BrowserUi.Panel p = BrowserUi.panel(BrowserActivity.this, "下载完成");
+            p.body.addView(BrowserUi.row(BrowserActivity.this, name,
+                    "已保存到 Download/" + Downloader.downloadDirName()
+                            + " · " + sizeText(item.size), null));
+            p.addAction("关闭", BrowserUi.secondary(BrowserActivity.this), v -> p.dismiss());
+            p.addAction("查看", BrowserUi.secondary(BrowserActivity.this), v -> {
+                p.dismiss();
+                showDownloadPage();
+            });
+            p.addAction("打开", BrowserUi.blue(BrowserActivity.this), v -> {
+                p.dismiss();
+                openDownloadItem(item);
+            });
+            p.show();
+        }
+
+        void fail(String msg) {
+            if (panel != null) {
+                panel.dismiss();
+                panel = null;
+            }
+            removeCapsule();
+            if (alive()) {
+                toast("下载失败：" + msg);
+            }
+        }
+
+        /** 任务被删除时收起进度弹窗与胶囊。 */
+        void cancelUi() {
+            if (panel != null) {
+                panel.dismiss();
+                panel = null;
+            }
+            removeCapsule();
         }
     }
 
@@ -3589,12 +4001,114 @@ public class BrowserActivity extends BaseActivity {
                 openDownloadItem(it);
             }
         });
+        row.setOnLongClickListener(v -> {
+            showDownloadItemMenu(it);
+            return true;
+        });
+
+        // 最右侧：进行中的内置下载可暂停 / 继续
+        boolean active = it.url != null && !it.url.isEmpty()
+                && ("进行中".equals(it.status) || "已暂停".equals(it.status));
+        if (active) {
+            TextView toggle = BrowserUi.text(this, it.paused ? "继续" : "暂停", 12.5f,
+                    BrowserUi.blue(this), true);
+            int px = BrowserUi.dp(this, 10);
+            int py = BrowserUi.dp(this, 6);
+            toggle.setPadding(px, py, px, py);
+            toggle.setOnClickListener(v -> {
+                Downloader.setPaused(it, !it.paused);
+                refreshDownloadList();
+            });
+            LinearLayout.LayoutParams tgLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tgLp.leftMargin = BrowserUi.dp(this, 8);
+            row.addView(toggle, tgLp);
+        }
         return row;
+    }
+
+    /** 下载条目长按菜单：重新下载、复制链接、分享、删除。 */
+    private void showDownloadItemMenu(final Downloader.Item it) {
+        final String url = it.url == null ? "" : it.url;
+        final boolean hasUrl = !url.isEmpty();
+        // 紧凑弹窗：随内容高度收缩
+        BrowserUi.Panel p = BrowserUi.panel(this, it.name);
+        p.body.addView(BrowserUi.row(this, "重新下载",
+                hasUrl ? "从原链接重新下载" : "缺少下载链接", v -> {
+                    p.dismiss();
+                    if (!hasUrl) {
+                        toast("缺少下载链接");
+                        return;
+                    }
+                    startDownload(url, it.name);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "复制下载链接",
+                hasUrl ? null : "缺少下载链接", v -> {
+                    p.dismiss();
+                    if (!hasUrl) {
+                        toast("缺少下载链接");
+                        return;
+                    }
+                    copyLink(url);
+                }));
+        p.body.addView(BrowserUi.row(this, "分享",
+                hasUrl ? null : "缺少下载链接", v -> {
+                    p.dismiss();
+                    if (!hasUrl) {
+                        toast("缺少下载链接");
+                        return;
+                    }
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("text/plain");
+                    send.putExtra(Intent.EXTRA_TEXT, url);
+                    try {
+                        startActivity(Intent.createChooser(send, "分享下载链接"));
+                    } catch (Exception e) {
+                        toast("没有可分享的应用");
+                    }
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "删除", "同时删除已下载的文件", v -> {
+            p.dismiss();
+            deleteDownload(it);
+        }));
+        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.show();
+    }
+
+    /** 删除下载任务及其文件，进行中的任务会同时停止。 */
+    private void deleteDownload(final Downloader.Item it) {
+        boolean hasFile = it.uri != null || it.file != null;
+        // 若该任务正显示进度弹窗或胶囊，先收起
+        if (activeJob != null && activeJob.name.equals(it.name)) {
+            activeJob.cancelUi();
+            activeJob = null;
+        }
+        Downloader.removeItem(it);
+        boolean deleted = false;
+        try {
+            if (it.uri != null) {
+                deleted = getContentResolver().delete(it.uri, null, null) > 0;
+            } else if (it.file != null) {
+                deleted = it.file.delete();
+            }
+        } catch (Exception ignored) {
+        }
+        refreshDownloadList();
+        if (!hasFile) {
+            toast("已从列表删除");
+        } else {
+            toast(deleted ? "已删除" : "删除失败");
+        }
     }
 
     private String downloadSubLine(Downloader.Item it) {
         if ("已完成".equals(it.status)) {
             return sizeText(it.size);
+        }
+        if ("已暂停".equals(it.status)) {
+            return it.progress >= 0 ? ("已暂停 " + it.progress + "%") : "已暂停";
         }
         if ("失败".equals(it.status)) {
             return "下载失败";

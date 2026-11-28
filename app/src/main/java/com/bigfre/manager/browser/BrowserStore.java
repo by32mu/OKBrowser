@@ -30,6 +30,7 @@ public class BrowserStore {
     private static final String KEY_DAV_AUTO = "lb_dav_auto";
     private static final String KEY_ADDRESS_MODE = "lb_address_mode";
     private static final String KEY_FONT_SIZE = "lb_font_size";
+    private static final String KEY_CLIP_TIP = "lb_clip_tip";
 
     /** 地址栏显示内容：网址 / 网页名称。 */
     public static final String ADDRESS_URL = "url";
@@ -548,6 +549,15 @@ public class BrowserStore {
 
     public void setDavAuto(boolean on) {
         prefs.edit().putBoolean(KEY_DAV_AUTO, on).apply();
+    }
+
+    /** 复制链接提示：复制后底部提示打开链接或直接搜索。 */
+    public boolean clipTip() {
+        return prefs.getBoolean(KEY_CLIP_TIP, true);
+    }
+
+    public void setClipTip(boolean on) {
+        prefs.edit().putBoolean(KEY_CLIP_TIP, on).apply();
     }
 
     public String addressMode() {
