@@ -21,8 +21,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.Rational;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -47,8 +49,10 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -68,7 +72,9 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -582,7 +588,7 @@ public class BrowserActivity extends BaseActivity {
                 showHistory();
                 break;
             case "downloads":
-                openDownloads();
+                openDownloadManager();
                 break;
             case "share":
                 sharePage();
@@ -840,7 +846,7 @@ public class BrowserActivity extends BaseActivity {
         v.setWebViewClient(new Client());
         v.setWebChromeClient(new Chrome());
         v.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) ->
-                Downloader.enqueueDirect(this, url, currentUrl, currentTitle));
+                handleDownload(url, mimetype, contentLength, null));
         CookieManager.getInstance().setAcceptThirdPartyCookies(v, true);
         attachEdgeGesture(v);
     }
@@ -2337,6 +2343,16 @@ public class BrowserActivity extends BaseActivity {
 
     private void showMenu() {
         BrowserUi.Panel p = BrowserUi.listPanel(this, "菜单");
+        // 下载管理 / 下载方式置于顶部
+        p.body.addView(BrowserUi.row(this, "下载管理", downloadManagerHint(), v -> {
+            p.dismiss();
+            openDownloadManager();
+        }));
+        p.body.addView(BrowserUi.row(this, "下载方式", downloadModeLabel(), v -> {
+            p.dismiss();
+            showDownloadModePanel();
+        }));
+        p.body.addView(BrowserUi.divider(this));
         final boolean bookmarked = store.isBookmarked(currentUrl);
         p.body.addView(BrowserUi.row(this, bookmarked ? "取消收藏" : "收藏本页",
                 isHome() ? "首页不可收藏" : currentUrl, v -> {
@@ -2404,10 +2420,6 @@ public class BrowserActivity extends BaseActivity {
         p.body.addView(BrowserUi.row(this, "历史记录", store.history().size() + " 条", v -> {
             p.dismiss();
             showHistory();
-        }));
-        p.body.addView(BrowserUi.row(this, "下载管理", "系统下载列表", v -> {
-            p.dismiss();
-            openDownloads();
         }));
         p.body.addView(BrowserUi.divider(this));
         p.body.addView(BrowserUi.rowAction(this, "广告拦截",
@@ -3217,6 +3229,485 @@ public class BrowserActivity extends BaseActivity {
         }
     }
 
+    /** 网页触发下载：按设置交给内置下载或系统下载器，未设置时让用户选择。 */
+    private void handleDownload(final String url, final String mime,
+                                final long size, final String nameHint) {
+        final String name = nameHint == null || nameHint.isEmpty()
+                ? Downloader.suggestedName(url, currentTitle, mime) : nameHint;
+        BrowserUi.Panel p = BrowserUi.panel(this, "要下载此文件吗？");
+        p.body.addView(BrowserUi.row(this, name,
+                "文件大小：" + (size > 0 ? sizeText(size) : "未知"), null));
+        p.addAction("复制链接", BrowserUi.secondary(this), v -> {
+            p.dismiss();
+            copyLink(url);
+        });
+        p.addAction("取消", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addAction("确定", BrowserUi.blue(this), v -> {
+            p.dismiss();
+            startDownload(url, name);
+        });
+        p.show();
+    }
+
+    /** 确认后按当前下载方式执行：内置或系统，二选一。 */
+    private void startDownload(final String url, final String name) {
+        if (BrowserStore.DOWNLOAD_SYSTEM.equals(store.downloadMode())) {
+            Downloader.enqueueDirectNamed(this, url, currentUrl, name);
+        } else {
+            Downloader.downloadDirectNamed(this, url, currentUrl, name);
+        }
+    }
+
+    private void showDownloadModePanel() {
+        final String current = store.downloadMode();
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "下载方式");
+        String[][] modes = {
+                {BrowserStore.DOWNLOAD_INTERNAL, "内置下载",
+                        "应用内下载，保存到 Download/OKBrowser"},
+                {BrowserStore.DOWNLOAD_SYSTEM, "系统下载",
+                        "交给系统下载管理器，通知栏可查看"}
+        };
+        for (final String[] m : modes) {
+            p.body.addView(BrowserUi.rowAction(this, m[1], m[2],
+                    m[0].equals(current) ? "使用中" : "设为",
+                    m[0].equals(current) ? BrowserUi.blue(this) : BrowserUi.secondary(this),
+                    v -> {
+                        store.setDownloadMode(m[0]);
+                        p.dismiss();
+                        toast("下载方式：" + m[1]);
+                    }));
+            p.body.addView(BrowserUi.divider(this));
+        }
+        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.show();
+    }
+
+    private String downloadModeLabel() {
+        return BrowserStore.DOWNLOAD_SYSTEM.equals(store.downloadMode())
+                ? "系统下载" : "内置下载";
+    }
+
+    private String downloadManagerHint() {
+        return BrowserStore.DOWNLOAD_SYSTEM.equals(store.downloadMode())
+                ? "系统下载列表" : "内置下载列表";
+    }
+
+    /** 下载管理入口跟随下载方式：系统→系统下载页，内置→内置下载页。 */
+    private void openDownloadManager() {
+        if (BrowserStore.DOWNLOAD_SYSTEM.equals(store.downloadMode())) {
+            openDownloads();
+        } else {
+            showDownloadPage();
+        }
+    }
+
+    // ---------------- 全屏下载页 ----------------
+
+    private View downloadPage;
+    private LinearLayout downloadListBox;
+    private LinearLayout downloadChipRow;
+    private EditText downloadSearch;
+    private int downloadFilter;
+    private static final String[] DOWNLOAD_FILTERS = {
+            "全部", "安装包", "视频", "音频", "图片", "压缩包", "文档"
+    };
+
+    private void showDownloadPage() {
+        closeDownloadPage();
+        ViewGroup content = findViewById(R.id.lbContent);
+        if (content == null) {
+            return;
+        }
+        FrameLayout page = new FrameLayout(this);
+        page.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{BrowserUi.color(this, R.color.lb_bg_top),
+                        BrowserUi.color(this, R.color.lb_bg_bottom)}));
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        int pad = BrowserUi.dp(this, 14);
+        col.setPadding(pad, BrowserUi.dp(this, 10), pad, 0);
+        page.addView(col, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        ImageButton back = new ImageButton(this);
+        back.setBackgroundResource(R.drawable.lb_bg_circle_ripple);
+        back.setImageResource(R.drawable.lb_ic_back);
+        back.setImageTintList(ColorStateList.valueOf(BrowserUi.icon(this)));
+        int bs = BrowserUi.dp(this, 40);
+        int bp = BrowserUi.dp(this, 9);
+        back.setPadding(bp, bp, bp, bp);
+        back.setOnClickListener(v -> closeDownloadPage());
+        head.addView(back, new LinearLayout.LayoutParams(bs, bs));
+
+        TextView title = BrowserUi.text(this, "下载", 20, BrowserUi.primary(this), true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = BrowserUi.dp(this, 8);
+        head.addView(title, tlp);
+
+        TextView sys = BrowserUi.text(this, "系统下载", 13, BrowserUi.blue(this), false);
+        sys.setPadding(BrowserUi.dp(this, 10), BrowserUi.dp(this, 6),
+                BrowserUi.dp(this, 10), BrowserUi.dp(this, 6));
+        sys.setOnClickListener(v -> openDownloads());
+        head.addView(sys);
+        col.addView(head, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        downloadSearch = new EditText(this);
+        downloadSearch.setSingleLine(true);
+        downloadSearch.setHint("搜索下载文件");
+        downloadSearch.setTextSize(13.5f);
+        downloadSearch.setTextColor(BrowserUi.primary(this));
+        downloadSearch.setHintTextColor(BrowserUi.secondary(this));
+        downloadSearch.setBackground(BrowserUi.fieldBackground(this));
+        int sp = BrowserUi.dp(this, 14);
+        downloadSearch.setPadding(sp, BrowserUi.dp(this, 8), sp, BrowserUi.dp(this, 8));
+        downloadSearch.setInputType(InputType.TYPE_CLASS_TEXT);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = BrowserUi.dp(this, 12);
+        col.addView(downloadSearch, slp);
+        downloadSearch.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int st, int c, int a) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int st, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                refreshDownloadList();
+            }
+        });
+
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        hsv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        downloadChipRow = new LinearLayout(this);
+        downloadChipRow.setOrientation(LinearLayout.HORIZONTAL);
+        hsv.addView(downloadChipRow);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = BrowserUi.dp(this, 10);
+        col.addView(hsv, hlp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        downloadListBox = new LinearLayout(this);
+        downloadListBox.setOrientation(LinearLayout.VERTICAL);
+        downloadListBox.setPadding(0, 0, 0, BrowserUi.dp(this, 24));
+        scroll.addView(downloadListBox);
+        col.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        downloadPage = page;
+        updateDownloadChips();
+        refreshDownloadList();
+    }
+
+    private void closeDownloadPage() {
+        if (downloadPage == null) {
+            return;
+        }
+        ViewParent parent = downloadPage.getParent();
+        if (parent instanceof ViewGroup) {
+            ((ViewGroup) parent).removeView(downloadPage);
+        }
+        downloadPage = null;
+        downloadListBox = null;
+        downloadChipRow = null;
+        downloadSearch = null;
+    }
+
+    private void updateDownloadChips() {
+        if (downloadChipRow == null) {
+            return;
+        }
+        downloadChipRow.removeAllViews();
+        for (int i = 0; i < DOWNLOAD_FILTERS.length; i++) {
+            final int index = i;
+            boolean active = index == downloadFilter;
+            TextView chip = BrowserUi.text(this, DOWNLOAD_FILTERS[i], 12.5f,
+                    active ? BrowserUi.blue(this) : BrowserUi.primary(this), active);
+            // 液态玻璃胶囊：半透明渐变 + 细描边，选中用蓝色淡底
+            int top = active ? BrowserUi.color(this, R.color.lb_accent_soft)
+                    : BrowserUi.color(this, R.color.lb_glass_top);
+            int bottom = active ? BrowserUi.color(this, R.color.lb_accent_soft)
+                    : BrowserUi.color(this, R.color.lb_glass_bottom);
+            GradientDrawable bg = new GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
+            bg.setCornerRadius(BrowserUi.dp(this, 18));
+            bg.setStroke(BrowserUi.dp(this, 1), active
+                    ? BrowserUi.blue(this) : BrowserUi.color(this, R.color.lb_glass_stroke));
+            chip.setBackground(bg);
+            chip.setPadding(BrowserUi.dp(this, 14), BrowserUi.dp(this, 6),
+                    BrowserUi.dp(this, 14), BrowserUi.dp(this, 6));
+            chip.setOnClickListener(v -> {
+                downloadFilter = index;
+                updateDownloadChips();
+                refreshDownloadList();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = BrowserUi.dp(this, 8);
+            downloadChipRow.addView(chip, lp);
+        }
+    }
+
+    private void refreshDownloadList() {
+        if (downloadListBox == null) {
+            return;
+        }
+        String q = downloadSearch == null ? ""
+                : downloadSearch.getText().toString().trim().toLowerCase(Locale.US);
+        downloadListBox.removeAllViews();
+        String lastDay = "";
+        int shown = 0;
+        for (Downloader.Item it : mergedDownloads()) {
+            if (!downloadMatches(it, downloadFilter)) {
+                continue;
+            }
+            if (!q.isEmpty() && !it.name.toLowerCase(Locale.US).contains(q)) {
+                continue;
+            }
+            String day = new SimpleDateFormat("M月d日 EEEE", Locale.CHINA)
+                    .format(new Date(it.time <= 0 ? System.currentTimeMillis() : it.time));
+            if (!day.equals(lastDay)) {
+                TextView h = BrowserUi.text(this, day, 12, BrowserUi.secondary(this), false);
+                h.setPadding(BrowserUi.dp(this, 2), BrowserUi.dp(this, 12),
+                        BrowserUi.dp(this, 2), BrowserUi.dp(this, 4));
+                downloadListBox.addView(h);
+                lastDay = day;
+            }
+            downloadListBox.addView(downloadFileRow(it));
+            shown++;
+        }
+        if (shown == 0) {
+            TextView empty = BrowserUi.text(this, "还没有下载文件", 13,
+                    BrowserUi.secondary(this), false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, BrowserUi.dp(this, 60), 0, 0);
+            downloadListBox.addView(empty);
+        }
+    }
+
+    private List<Downloader.Item> mergedDownloads() {
+        List<Downloader.Item> out = new ArrayList<>();
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
+        for (Downloader.Item it : Downloader.items()) {
+            seen.add(it.name);
+            out.add(it);
+        }
+        for (Downloader.Item it : Downloader.scanFiles(this)) {
+            if (!seen.contains(it.name)) {
+                seen.add(it.name);
+                out.add(it);
+            }
+        }
+        out.sort((a, b) -> Long.compare(b.time, a.time));
+        return out;
+    }
+
+    private boolean downloadMatches(Downloader.Item it, int filter) {
+        if (filter <= 0) {
+            return true;
+        }
+        String n = it.name.toLowerCase(Locale.US);
+        String[] list;
+        switch (filter) {
+            case 1:
+                list = new String[]{".apk"};
+                break;
+            case 2:
+                list = new String[]{".mp4", ".mkv", ".webm", ".ts", ".m4v", ".mov", ".flv"};
+                break;
+            case 3:
+                list = new String[]{".mp3", ".aac", ".m4a", ".wav", ".flac"};
+                break;
+            case 4:
+                list = new String[]{".jpg", ".jpeg", ".png", ".gif", ".webp"};
+                break;
+            case 5:
+                list = new String[]{".zip", ".rar", ".7z", ".tar", ".gz"};
+                break;
+            default:
+                list = new String[]{".pdf", ".doc", ".docx", ".xls", ".xlsx",
+                        ".ppt", ".pptx", ".txt"};
+                break;
+        }
+        for (String e : list) {
+            if (n.endsWith(e)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private View downloadFileRow(final Downloader.Item it) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(BrowserUi.dp(this, 2), BrowserUi.dp(this, 9),
+                BrowserUi.dp(this, 2), BrowserUi.dp(this, 9));
+
+        String ext = extensionOf(it.name);
+        TextView icon = BrowserUi.text(this, ext.toUpperCase(Locale.US), 9.5f,
+                Color.WHITE, true);
+        icon.setGravity(Gravity.CENTER);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setCornerRadius(BrowserUi.dp(this, 11));
+        ibg.setColor(downloadColorFor(ext));
+        icon.setBackground(ibg);
+        row.addView(icon, new LinearLayout.LayoutParams(
+                BrowserUi.dp(this, 42), BrowserUi.dp(this, 42)));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView name = BrowserUi.text(this, it.name, 14, BrowserUi.primary(this), false);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        TextView sub = BrowserUi.text(this, downloadSubLine(it), 11.5f,
+                BrowserUi.secondary(this), false);
+        texts.addView(name);
+        texts.addView(sub);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = BrowserUi.dp(this, 12);
+        row.addView(texts, tlp);
+
+        row.setOnClickListener(v -> {
+            if ("已完成".equals(it.status)) {
+                openDownloadItem(it);
+            }
+        });
+        return row;
+    }
+
+    private String downloadSubLine(Downloader.Item it) {
+        if ("已完成".equals(it.status)) {
+            return sizeText(it.size);
+        }
+        if ("失败".equals(it.status)) {
+            return "下载失败";
+        }
+        return it.progress >= 0 ? ("下载中 " + it.progress + "%") : "下载中";
+    }
+
+    private String extensionOf(String name) {
+        if (name == null) {
+            return "?";
+        }
+        int dot = name.lastIndexOf('.');
+        if (dot >= 0 && dot < name.length() - 1) {
+            String e = name.substring(dot + 1).toLowerCase(Locale.US);
+            return e.length() > 4 ? e.substring(0, 4) : e;
+        }
+        return "?";
+    }
+
+    private int downloadColorFor(String ext) {
+        switch (ext) {
+            case "apk":
+                return 0xFF4E7CF6;
+            case "zip":
+            case "rar":
+                return 0xFFF2A33C;
+            case "mp4":
+            case "mkv":
+            case "ts":
+            case "webm":
+                return 0xFFE05252;
+            case "mp3":
+            case "aac":
+            case "m4a":
+                return 0xFF3FB27F;
+            case "jpg":
+            case "jpeg":
+            case "png":
+            case "gif":
+            case "webp":
+                return 0xFF8F7BF6;
+            case "pdf":
+            case "doc":
+            case "txt":
+                return 0xFF6D93F8;
+            default:
+                return 0xFF8A9099;
+        }
+    }
+
+    private void openDownloadItem(Downloader.Item it) {
+        try {
+            if (it.uri != null) {
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(it.uri, mimeOf(it.name));
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } else {
+                toast("文件位置：Download/" + Downloader.downloadDirName() + "/" + it.name);
+            }
+        } catch (Exception e) {
+            toast("没有可打开该文件的应用");
+        }
+    }
+
+    private String sizeText(long bytes) {
+        if (bytes <= 0) {
+            return "大小未知";
+        }
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024 * 1024) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024f);
+        }
+        return String.format(Locale.US, "%.1f MB", bytes / (1024f * 1024f));
+    }
+
+    private String mimeOf(String name) {
+        String n = name == null ? "" : name.toLowerCase(Locale.US);
+        if (n.endsWith(".mp4") || n.endsWith(".m4v")) {
+            return "video/mp4";
+        }
+        if (n.endsWith(".webm")) {
+            return "video/webm";
+        }
+        if (n.endsWith(".mkv")) {
+            return "video/x-matroska";
+        }
+        if (n.endsWith(".mp3")) {
+            return "audio/mpeg";
+        }
+        if (n.endsWith(".aac")) {
+            return "audio/aac";
+        }
+        if (n.endsWith(".ts")) {
+            return "video/mp2t";
+        }
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) {
+            return "image/jpeg";
+        }
+        if (n.endsWith(".png")) {
+            return "image/png";
+        }
+        if (n.endsWith(".pdf")) {
+            return "application/pdf";
+        }
+        if (n.endsWith(".apk")) {
+            return "application/vnd.android.package-archive";
+        }
+        return "application/octet-stream";
+    }
+
     private void openDownloads() {
         try {
             Intent i = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
@@ -3256,7 +3747,7 @@ public class BrowserActivity extends BaseActivity {
                 p.body.addView(BrowserUi.rowAction(this, it.name(), sub, "下载",
                         BrowserUi.blue(this), v -> {
                             p.dismiss();
-                            Downloader.enqueueDirect(this, it.url, it.pageUrl, it.name());
+                            handleDownload(it.url, null, -1, it.name());
                         }));
             } else {
                 p.body.addView(BrowserUi.rowAction(this, it.name(),
@@ -3362,6 +3853,10 @@ public class BrowserActivity extends BaseActivity {
 
     @Override
     public void onBackPressed() {
+        if (downloadPage != null) {
+            closeDownloadPage();
+            return;
+        }
         if (fullscreenShowing) {
             if (customViewCallback != null) {
                 customViewCallback.onCustomViewHidden();

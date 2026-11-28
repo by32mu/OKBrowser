@@ -37,18 +37,23 @@ public class BrowserStore {
     private static final String KEY_INCOGNITO = "lb_incognito";
     private static final String KEY_RESTORE_LAST = "lb_restore_last";
     private static final String KEY_LAST_PAGE = "lb_last_page";
+    private static final String KEY_DOWNLOAD_MODE = "lb_download_mode";
+
+    /** 下载方式：系统下载管理器 / 内置下载（二选一，默认内置）。 */
+    public static final String DOWNLOAD_SYSTEM = "system";
+    public static final String DOWNLOAD_INTERNAL = "internal";
     private static final String KEY_THEME_MODE = "lb_theme_mode";
     private static final String KEY_DOCK_ACTIONS = "lb_dock_actions_v2";
     private static final String KEY_DOCK_COUNT = "lb_dock_count_v2";
-    private static final String KEY_TOP_ACTIONS = "lb_top_actions_v2";
+    private static final String KEY_TOP_ACTIONS = "lb_top_actions_v3";
     private static final String KEY_TOP_PER_SIDE = "lb_top_per_side";
     private static final String[] DOCK_DEFAULTS = {
             "back", "incognito", "ua", "downloads", "forward",
             "menu", "video", "home"
     };
-    /** 顶栏槽位：0~2 在网页框左侧，3~5 在右侧。 */
+    /** 顶栏槽位：0~2 在网页框左侧，3~5 在右侧；左上角第一个默认新建标签页。 */
     private static final String[] TOP_DEFAULTS = {
-            "bookmark", "history", "bookmarks",
+            "newtab", "history", "bookmarks",
             "refresh", "menu", "downloads"
     };
 
@@ -403,6 +408,16 @@ public class BrowserStore {
 
     public void setLastPage(String url) {
         prefs.edit().putString(KEY_LAST_PAGE, url == null ? "" : url).apply();
+    }
+
+    public String downloadMode() {
+        String mode = prefs.getString(KEY_DOWNLOAD_MODE, DOWNLOAD_INTERNAL);
+        return DOWNLOAD_SYSTEM.equals(mode) ? DOWNLOAD_SYSTEM : DOWNLOAD_INTERNAL;
+    }
+
+    public void setDownloadMode(String mode) {
+        prefs.edit().putString(KEY_DOWNLOAD_MODE,
+                DOWNLOAD_SYSTEM.equals(mode) ? DOWNLOAD_SYSTEM : DOWNLOAD_INTERNAL).apply();
     }
 
     public String themeMode() {

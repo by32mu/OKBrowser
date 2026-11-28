@@ -1,8 +1,12 @@
 package com.bigfre.manager.browser;
 
 import android.app.DownloadManager;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -11,6 +15,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.webkit.CookieManager;
 import android.widget.Toast;
+
+import androidx.core.app.NotificationCompat;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -41,9 +47,102 @@ public final class Downloader {
             + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
     private static final ExecutorService POOL = Executors.newFixedThreadPool(2);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final String SUB_DIR = "LiquidBrowser";
+    private static final String SUB_DIR = "OKBrowser";
 
     private Downloader() {
+    }
+
+    // ---------------- 内置下载任务记录 ----------------
+
+    public static final class Item {
+        public final String name;
+        public final String url;
+        public final long time;
+        public String status = "进行中";
+        public int progress = -1;
+        public long size;
+        public Uri uri;
+        public File file;
+
+        Item(String name, String url, long time) {
+            this.name = name;
+            this.url = url;
+            this.time = time;
+        }
+    }
+
+    private static final List<Item> ITEMS =
+            java.util.Collections.synchronizedList(new ArrayList<>());
+    private static final int ITEM_LIMIT = 50;
+
+    public static List<Item> items() {
+        synchronized (ITEMS) {
+            return new ArrayList<>(ITEMS);
+        }
+    }
+
+    /** 内置下载的保存子目录名。 */
+    public static String downloadDirName() {
+        return SUB_DIR;
+    }
+
+    private static void remember(Item it) {
+        synchronized (ITEMS) {
+            ITEMS.add(0, it);
+            while (ITEMS.size() > ITEM_LIMIT) {
+                ITEMS.remove(ITEMS.size() - 1);
+            }
+        }
+    }
+
+    /** 扫描 Download/OKBrowser 里已经存在的内置下载文件。 */
+    public static List<Item> scanFiles(Context c) {
+        List<Item> out = new ArrayList<>();
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                String[] proj = {
+                        android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                        android.provider.MediaStore.MediaColumns.SIZE,
+                        android.provider.MediaStore.MediaColumns.DATE_ADDED,
+                        android.provider.MediaStore.MediaColumns._ID
+                };
+                String sel = android.provider.MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?";
+                android.database.Cursor cur = c.getContentResolver().query(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj, sel,
+                        new String[]{"%" + SUB_DIR + "%"},
+                        android.provider.MediaStore.MediaColumns.DATE_ADDED + " DESC");
+                if (cur != null) {
+                    while (cur.moveToNext()) {
+                        Item it = new Item(cur.getString(0), "", cur.getLong(2) * 1000L);
+                        it.size = cur.getLong(1);
+                        it.status = "已完成";
+                        it.uri = android.content.ContentUris.withAppendedId(
+                                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                cur.getLong(3));
+                        out.add(it);
+                    }
+                    cur.close();
+                }
+            } else {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS), SUB_DIR);
+                File[] files = dir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (!f.isFile()) {
+                            continue;
+                        }
+                        Item it = new Item(f.getName(), "", f.lastModified());
+                        it.size = f.length();
+                        it.status = "已完成";
+                        it.file = f;
+                        out.add(it);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     public static boolean isDirectKind(String kind) {
@@ -51,8 +150,33 @@ public final class Downloader {
                 && !"blob".equals(kind);
     }
 
+    /** 按 URL / 网页标题 / MIME 推断下载文件名，供下载确认弹窗展示。 */
+    public static String suggestedName(String url, String title, String mime) {
+        String ext = extOf(url);
+        if (mime != null) {
+            String m = mime.split(";")[0].trim().toLowerCase(Locale.US);
+            if (m.contains("vnd.android.package-archive")) {
+                ext = "apk";
+            } else if (m.startsWith("image/")) {
+                ext = m.substring(6).replace("jpeg", "jpg");
+            } else if (m.startsWith("audio/") || m.startsWith("video/")) {
+                ext = m.substring(6);
+            } else if (m.contains("pdf")) {
+                ext = "pdf";
+            } else if (m.contains("zip")) {
+                ext = "zip";
+            }
+        }
+        return fileName(url, title, ext);
+    }
+
     /** 直链下载：带上 UA / Cookie / Referer，成功率与网页播放条件一致。 */
     public static void enqueueDirect(Context c, String url, String pageUrl, String title) {
+        enqueueDirectNamed(c, url, pageUrl, fileName(url, title, extOf(url)));
+    }
+
+    /** 直链下载（文件名已确定）。 */
+    public static void enqueueDirectNamed(Context c, String url, String pageUrl, String name) {
         try {
             DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
             req.setAllowedOverMetered(true);
@@ -65,7 +189,6 @@ public final class Downloader {
             if (cookie != null && !cookie.isEmpty()) {
                 req.addRequestHeader("Cookie", cookie);
             }
-            String name = fileName(url, title, extOf(url));
             req.setTitle(name);
             req.setDescription("OK浏览器下载");
             req.setNotificationVisibility(
@@ -82,6 +205,125 @@ public final class Downloader {
         } catch (Exception e) {
             toast(c, "下载失败：" + e.getClass().getSimpleName());
         }
+    }
+
+    /** 内置下载：应用内自己拉取文件，保存到 Download/OKBrowser，并显示进度通知。 */
+    public static void downloadDirect(Context c, String url, String pageUrl, String title) {
+        downloadDirectNamed(c, url, pageUrl, fileName(url, title, extOf(url)));
+    }
+
+    /** 内置下载（文件名已确定）。 */
+    public static void downloadDirectNamed(Context c, String url, String pageUrl, final String name) {
+        final Context app = c.getApplicationContext();
+        final Item item = new Item(name, url, System.currentTimeMillis());
+        remember(item);
+        toast(c, "开始内置下载：" + name);
+        POOL.execute(() -> {
+            OutputStream out = null;
+            Uri pendingUri = null;
+            File legacyFile = null;
+            long done = 0;
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setRequestProperty("User-Agent", UA);
+                if (pageUrl != null && !pageUrl.isEmpty()) {
+                    conn.setRequestProperty("Referer", pageUrl);
+                }
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null && !cookie.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookie);
+                }
+                conn.setInstanceFollowRedirects(true);
+                int code = conn.getResponseCode();
+                if (code >= 400) {
+                    throw new IOException("HTTP " + code);
+                }
+                String mime = conn.getContentType();
+                long total = conn.getContentLengthLong();
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put("_display_name", name);
+                    if (mime != null && mime.contains("/")) {
+                        cv.put("mime_type", mime.split(";")[0].trim());
+                    }
+                    cv.put("relative_path", Environment.DIRECTORY_DOWNLOADS + "/" + SUB_DIR);
+                    cv.put("is_pending", 1);
+                    pendingUri = app.getContentResolver().insert(
+                            android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (pendingUri == null) {
+                        throw new IOException("无法创建下载文件");
+                    }
+                    out = app.getContentResolver().openOutputStream(pendingUri);
+                } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_DOWNLOADS), SUB_DIR);
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        dir = new File(app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), SUB_DIR);
+                        dir.mkdirs();
+                    }
+                    legacyFile = new File(dir, name);
+                    out = new FileOutputStream(legacyFile);
+                }
+                if (out == null) {
+                    throw new IOException("无法写入下载目录");
+                }
+                notifyProgress(app, name, -1);
+                InputStream in = conn.getInputStream();
+                byte[] buf = new byte[16384];
+                int lastPct = -1;
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    done += n;
+                    item.size = done;
+                    if (total > 0) {
+                        int pct = (int) (done * 100 / total);
+                        if (pct - lastPct >= 5) {
+                            lastPct = pct;
+                            item.progress = pct;
+                            notifyProgress(app, name, pct);
+                        }
+                    }
+                }
+                in.close();
+                out.flush();
+                out.close();
+                out = null;
+                if (pendingUri != null) {
+                    ContentValues doneCv = new ContentValues();
+                    doneCv.put("is_pending", 0);
+                    app.getContentResolver().update(pendingUri, doneCv, null, null);
+                } else if (legacyFile != null) {
+                    MediaScannerConnection.scanFile(app,
+                            new String[]{legacyFile.getAbsolutePath()}, null, null);
+                }
+                item.progress = 100;
+                item.size = done;
+                item.status = "已完成";
+                item.uri = pendingUri;
+                item.file = legacyFile;
+                notifyDone(app, name);
+                toastOnMain(app, "已下载：Download/" + SUB_DIR + "/" + name);
+            } catch (Exception e) {
+                item.status = "失败";
+                if (out != null) {
+                    try {
+                        out.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                if (pendingUri != null) {
+                    try {
+                        app.getContentResolver().delete(pendingUri, null, null);
+                    } catch (Exception ignored) {
+                    }
+                }
+                notifyFail(app, name);
+                toastOnMain(app, "下载失败：" + messageOf(e));
+            }
+        });
     }
 
     /** 直接按 m3u8 地址下载。 */
@@ -459,6 +701,78 @@ public final class Downloader {
             return e.getClass().getSimpleName();
         }
         return msg.length() > 40 ? msg.substring(0, 40) : msg;
+    }
+
+    // ---------------- 下载通知 ----------------
+
+    private static final String CHANNEL_ID = "lb_download";
+
+    private static NotificationManager notificationManager(Context c) {
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null && Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(new NotificationChannel(
+                    CHANNEL_ID, "下载", NotificationManager.IMPORTANCE_LOW));
+        }
+        return nm;
+    }
+
+    private static void notifyProgress(Context c, String name, int pct) {
+        try {
+            NotificationManager nm = notificationManager(c);
+            if (nm == null) {
+                return;
+            }
+            NotificationCompat.Builder b = new NotificationCompat.Builder(c, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle("正在下载")
+                    .setContentText(name)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(true);
+            if (pct >= 0) {
+                b.setProgress(100, pct, false);
+            } else {
+                b.setProgress(0, 0, true);
+            }
+            nm.notify(name.hashCode(), b.build());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void notifyDone(Context c, String name) {
+        try {
+            NotificationManager nm = notificationManager(c);
+            if (nm == null) {
+                return;
+            }
+            Intent i = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            PendingIntent pi = PendingIntent.getActivity(c, name.hashCode(), i,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            NotificationCompat.Builder b = new NotificationCompat.Builder(c, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("下载完成")
+                    .setContentText(name)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi);
+            nm.notify(name.hashCode(), b.build());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void notifyFail(Context c, String name) {
+        try {
+            NotificationManager nm = notificationManager(c);
+            if (nm == null) {
+                return;
+            }
+            NotificationCompat.Builder b = new NotificationCompat.Builder(c, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle("下载失败")
+                    .setContentText(name)
+                    .setAutoCancel(true);
+            nm.notify(name.hashCode(), b.build());
+        } catch (Exception ignored) {
+        }
     }
 
     private static void toast(Context c, String msg) {
