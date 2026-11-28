@@ -69,6 +69,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -146,6 +147,14 @@ public class BrowserActivity extends BaseActivity {
     private String lastClosedUrl = "";
     private String lastClosedTitle = "";
     private float lastPageScroll;
+    /** 各网页最后滚动位置，返回时恢复。 */
+    private final HashMap<String, Integer> scrollPositions = new HashMap<>();
+    private boolean restoreScrollOnBack;
+    private boolean restoringScroll;
+    /** 保留已离开的页面实例（最多 3 个），返回时直接切回，不重新加载。 */
+    private final ArrayList<WebView> cachedBack = new ArrayList<>();
+    private final ArrayList<WebView> cachedForward = new ArrayList<>();
+    private static final int PAGE_CACHE_LIMIT = 3;
     private long lastBarToggle;
     private int webRadiusPx;
     private int statusBarInset;
@@ -579,13 +588,13 @@ public class BrowserActivity extends BaseActivity {
                 sharePage();
                 break;
             case "back":
-                if (web.canGoBack()) {
-                    goBackWithSnapshot();
+                if (canGoBackAny()) {
+                    navigateBack();
                 }
                 break;
             case "forward":
-                if (web.canGoForward()) {
-                    web.goForward();
+                if (canGoForwardAny()) {
+                    navigateForward();
                 }
                 break;
             case "refresh":
@@ -683,6 +692,7 @@ public class BrowserActivity extends BaseActivity {
 
     private void newTab() {
         saveCurrentTab();
+        clearPageCache();
         tabs.add(new Tab());
         tabIndex = tabs.size() - 1;
         loadHome();
@@ -693,6 +703,7 @@ public class BrowserActivity extends BaseActivity {
             return;
         }
         saveCurrentTab();
+        clearPageCache();
         tabIndex = index;
         openTab(tabs.get(index));
     }
@@ -709,6 +720,9 @@ public class BrowserActivity extends BaseActivity {
                 && !closingUrl.startsWith("file:///android_asset/")) {
             lastClosedUrl = closingUrl;
             lastClosedTitle = closingTitle == null ? "" : closingTitle;
+        }
+        if (index == tabIndex) {
+            clearPageCache();
         }
         tabs.remove(index);
         if (tabs.isEmpty()) {
@@ -791,7 +805,14 @@ public class BrowserActivity extends BaseActivity {
     @SuppressLint("SetJavaScriptEnabled")
     private void setupWeb() {
         web = findViewById(R.id.lbWeb);
-        WebSettings s = web.getSettings();
+        configureWebView(web);
+        CookieManager.getInstance().setAcceptCookie(true);
+    }
+
+    /** 新页面实例与初始 WebView 共用同一套设置与回调。 */
+    @SuppressLint("SetJavaScriptEnabled")
+    private void configureWebView(WebView v) {
+        WebSettings s = v.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
@@ -810,28 +831,26 @@ public class BrowserActivity extends BaseActivity {
         s.setAllowContentAccess(true);
         s.setCacheMode(incognito ? WebSettings.LOAD_NO_CACHE : WebSettings.LOAD_DEFAULT);
         s.setTextZoom(store.fontSize());
-        applyUa();
+        applyUaTo(v);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             s.setForceDark(nightMode() ? WebSettings.FORCE_DARK_ON : WebSettings.FORCE_DARK_OFF);
         }
-        web.setBackgroundColor(Color.TRANSPARENT);
-        web.addJavascriptInterface(new Bridge(), "LB");
-        web.setWebViewClient(new Client());
-        web.setWebChromeClient(new Chrome());
-        web.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) ->
+        v.setBackgroundColor(Color.TRANSPARENT);
+        v.addJavascriptInterface(new Bridge(), "LB");
+        v.setWebViewClient(new Client());
+        v.setWebChromeClient(new Chrome());
+        v.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) ->
                 Downloader.enqueueDirect(this, url, currentUrl, currentTitle));
-
-        CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
-        setupEdgeGestures();
+        CookieManager.getInstance().setAcceptThirdPartyCookies(v, true);
+        attachEdgeGesture(v);
     }
 
     /** 顶栏前进后退按钮关闭时，用屏幕左右边缘横滑手势切换。 */
-    private void setupEdgeGestures() {
+    private void attachEdgeGesture(final WebView target) {
         // 起点在屏幕边缘 60dp 内即可，避开系统手势导航的极窄边缘条
         final int edge = BrowserUi.dp(this, 60);
         final int trigger = BrowserUi.dp(this, 56);
-        web.setOnTouchListener(new View.OnTouchListener() {
+        target.setOnTouchListener(new View.OnTouchListener() {
             float downX;
             float downY;
             boolean tracking;
@@ -866,17 +885,16 @@ public class BrowserActivity extends BaseActivity {
                                 restoreBarsFromGesture();
                                 return false;
                             }
-                            if (web != null && web.canGoBack()) {
-                                goBackWithSnapshot();
+                            if (canGoBackAny()) {
+                                navigateBack();
                             }
                         } else if (fromRight && dx < 0) {
                             if (immersive || (store.hideTop() && store.hideBottom())) {
                                 restoreBarsFromGesture();
                                 return false;
                             }
-                            if (web != null && web.canGoForward()) {
-                                keepBarsHiddenOnNextPage = autoHidden;
-                                web.goForward();
+                            if (canGoForwardAny()) {
+                                navigateForward();
                             }
                         }
                         return false;
@@ -1053,6 +1071,9 @@ public class BrowserActivity extends BaseActivity {
             return;
         }
         keepBarsHiddenOnNextPage = autoHidden;
+        restoreScrollOnBack = true;
+        // 同文档返回时 onPageFinished 不会触发，超时后清掉标记
+        main.postDelayed(() -> restoreScrollOnBack = false, 4000);
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || backSnapshot == null
                 || web.getWidth() <= 0 || web.getHeight() <= 0) {
             web.goBack();
@@ -1100,10 +1121,206 @@ public class BrowserActivity extends BaseActivity {
         }).start();
     }
 
+    /** 返回时按 URL 恢复目标页之前的滚动位置。 */
+    private void restoreScrollIfNeeded(WebView view, String url) {
+        if (!restoreScrollOnBack) {
+            return;
+        }
+        restoreScrollOnBack = false;
+        if (view == null) {
+            return;
+        }
+        Integer y = scrollPositions.get(url == null ? "" : url);
+        if (y == null || y <= 0) {
+            return;
+        }
+        final int pos = y;
+        restoringScroll = true;
+        applyScrollTo(view, pos);
+        view.postDelayed(() -> applyScrollTo(view, pos), 450);
+        view.postDelayed(() -> restoringScroll = false, 1000);
+    }
+
+    private void applyScrollTo(WebView view, int y) {
+        if (view == null) {
+            return;
+        }
+        view.evaluateJavascript("(function(){try{window.scrollTo(0," + y
+                + ");}catch(e){}})();", null);
+    }
+
+    // ---------------- 页面实例缓存（返回不重新加载） ----------------
+
+    private boolean canGoBackAny() {
+        return !cachedBack.isEmpty() || (web != null && web.canGoBack());
+    }
+
+    private boolean canGoForwardAny() {
+        return !cachedForward.isEmpty() || (web != null && web.canGoForward());
+    }
+
+    /** 后退：优先切回缓存的页面实例（原样、不加载），没有缓存再走 WebView 内部历史。 */
+    private void navigateBack() {
+        if (!cachedBack.isEmpty()) {
+            hideSnapshot();
+            WebView prev = cachedBack.remove(cachedBack.size() - 1);
+            WebView old = web;
+            if (old != null) {
+                old.onPause();
+                old.setVisibility(View.INVISIBLE);
+                if (cachedForward.size() >= PAGE_CACHE_LIMIT) {
+                    destroyWebView(cachedForward.remove(0));
+                }
+                cachedForward.add(old);
+            }
+            activateWeb(prev);
+            return;
+        }
+        if (web != null && web.canGoBack()) {
+            goBackWithSnapshot();
+        }
+    }
+
+    /** 前进：同样优先切回缓存页。 */
+    private void navigateForward() {
+        if (!cachedForward.isEmpty()) {
+            hideSnapshot();
+            WebView next = cachedForward.remove(cachedForward.size() - 1);
+            WebView old = web;
+            if (old != null) {
+                old.onPause();
+                old.setVisibility(View.INVISIBLE);
+                if (cachedBack.size() >= PAGE_CACHE_LIMIT) {
+                    destroyWebView(cachedBack.remove(0));
+                }
+                cachedBack.add(old);
+            }
+            activateWeb(next);
+            return;
+        }
+        if (web != null && web.canGoForward()) {
+            keepBarsHiddenOnNextPage = autoHidden;
+            web.goForward();
+        }
+    }
+
+    /** 打开链接 / 新网址：当前页留在缓存里，新建 WebView 加载目标页。 */
+    private void openUrlInNewPage(String url) {
+        if (url == null || url.isEmpty()) {
+            return;
+        }
+        String lower = url.toLowerCase(Locale.US);
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+            loadUrl(url);
+            return;
+        }
+        if (web != null && !currentUrl.isEmpty()
+                && (currentUrl.startsWith("http://") || currentUrl.startsWith("https://"))) {
+            WebView old = web;
+            old.onPause();
+            old.setVisibility(View.INVISIBLE);
+            cachedBack.add(old);
+            while (cachedBack.size() > PAGE_CACHE_LIMIT) {
+                destroyWebView(cachedBack.remove(0));
+            }
+            clearForwardCache();
+            WebView nv = createWebView();
+            web = nv;
+            nv.setVisibility(View.VISIBLE);
+            nv.onResume();
+            hideSnapshot();
+        }
+        loadUrl(url);
+    }
+
+    private WebView createWebView() {
+        WebView v = new WebView(this);
+        v.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        configureWebView(v);
+        ViewGroup wrap = findViewById(R.id.lbWebWrap);
+        if (wrap != null) {
+            wrap.addView(v, 0);
+        }
+        return v;
+    }
+
+    private void destroyWebView(WebView v) {
+        if (v == null) {
+            return;
+        }
+        try {
+            ViewParent parent = v.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(v);
+            }
+            v.removeJavascriptInterface("LB");
+            v.stopLoading();
+            v.destroy();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void clearPageCache() {
+        for (WebView v : cachedBack) {
+            destroyWebView(v);
+        }
+        cachedBack.clear();
+        clearForwardCache();
+    }
+
+    private void clearForwardCache() {
+        for (WebView v : cachedForward) {
+            destroyWebView(v);
+        }
+        cachedForward.clear();
+    }
+
+    /** 切回缓存页：恢复地址、标题与胶囊状态，页面本身不重新加载。 */
+    private void activateWeb(WebView v) {
+        if (v == null) {
+            return;
+        }
+        web = v;
+        v.setVisibility(View.VISIBLE);
+        v.onResume();
+        v.requestFocus();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            v.getSettings().setForceDark(nightMode()
+                    ? WebSettings.FORCE_DARK_ON : WebSettings.FORCE_DARK_OFF);
+        }
+        String u = v.getUrl();
+        currentUrl = u == null ? "" : u;
+        String t = v.getTitle();
+        currentTitle = t == null ? "" : t;
+        markMode = false;
+        autoHidden = false;
+        lastPageScroll = 0;
+        updateAddress(currentUrl);
+        saveCurrentTab();
+        applyBarSettings();
+        updateVideoBadge();
+    }
+
     private class Client extends WebViewClient {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-            return handleScheme(request.getUrl());
+            Uri u = request.getUrl();
+            if (handleScheme(u)) {
+                return true;
+            }
+            if (view != web || !request.isForMainFrame() || request.isRedirect()) {
+                return false;
+            }
+            String url = u.toString();
+            String base = url.split("#")[0];
+            String curBase = currentUrl == null ? "" : currentUrl.split("#")[0];
+            if (url.equals(currentUrl) || base.equals(curBase)) {
+                return false;
+            }
+            // 用户点链接 / 页面脚本跳转：新建页面实例加载，当前页留在缓存里，返回时原样恢复
+            openUrlInNewPage(url);
+            return true;
         }
 
         @Override
@@ -1123,6 +1340,9 @@ public class BrowserActivity extends BaseActivity {
 
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+            if (view != web) {
+                return;
+            }
             currentUrl = url == null ? "" : url;
             currentTitle = "";
             markMode = false;
@@ -1144,13 +1364,13 @@ public class BrowserActivity extends BaseActivity {
                 prepareStatusScrimFallback();
             }
             // 尽早挂上媒体探测钩子，避免页面脚本先创建 blob 播放列表
-            web.evaluateJavascript(WebJs.BASE, null);
+            view.evaluateJavascript(WebJs.BASE, null);
             // dvh 兼容垫片：老 WebView 上让 100dvh 布局的页面恢复滚动
-            web.evaluateJavascript(WebJs.FIX_VIEWPORT, null);
+            view.evaluateJavascript(WebJs.FIX_VIEWPORT, null);
             // 油猴脚本尽早注入一次，页面加载完成后再补一次（脚本自带去重）
             String us = UserScripts.buildFor(store.scripts(), currentUrl);
             if (!us.isEmpty()) {
-                web.evaluateJavascript(us, null);
+                view.evaluateJavascript(us, null);
             }
             sniffer.beginPage(currentUrl);
             updateAddress(currentUrl);
@@ -1162,6 +1382,9 @@ public class BrowserActivity extends BaseActivity {
 
         @Override
         public void onPageCommitVisible(WebView view, String url) {
+            if (view != web) {
+                return;
+            }
             // 首帧可见时主题色已解析，尽量提前取到网页底色
             syncStatusBarTone(view);
             view.evaluateJavascript(WebJs.FIX_VIEWPORT, null);
@@ -1170,6 +1393,9 @@ public class BrowserActivity extends BaseActivity {
 
         @Override
         public void onPageFinished(WebView view, String url) {
+            if (view != web) {
+                return;
+            }
             currentUrl = url == null ? "" : url;
             injectScripts();
             syncStatusBarTone(view);
@@ -1182,6 +1408,7 @@ public class BrowserActivity extends BaseActivity {
             }
             updateAddress(currentUrl);
             saveCurrentTab();
+            restoreScrollIfNeeded(view, url);
             hideSnapshot();
             if (progress != null) {
                 progress.setVisibility(View.GONE);
@@ -1191,6 +1418,9 @@ public class BrowserActivity extends BaseActivity {
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request,
                                     android.webkit.WebResourceError error) {
+            if (view != web) {
+                return;
+            }
             if (request.isForMainFrame()) {
                 if (progress != null) {
                     progress.setVisibility(View.GONE);
@@ -1204,6 +1434,10 @@ public class BrowserActivity extends BaseActivity {
         public void onReceivedSslError(WebView view,
                                        android.webkit.SslErrorHandler handler,
                                        android.net.http.SslError error) {
+            if (view != web) {
+                handler.cancel();
+                return;
+            }
             handler.cancel();
             toast("该网站证书不受信任，已停止加载");
         }
@@ -1213,6 +1447,9 @@ public class BrowserActivity extends BaseActivity {
     private class Chrome extends WebChromeClient {
         @Override
         public void onReceivedTitle(WebView view, String title) {
+            if (view != web) {
+                return;
+            }
             currentTitle = title == null ? "" : title;
             if (BrowserStore.ADDRESS_TITLE.equals(store.addressMode())) {
                 updateAddress(currentUrl);
@@ -1221,7 +1458,7 @@ public class BrowserActivity extends BaseActivity {
 
         @Override
         public void onProgressChanged(WebView view, int newProgress) {
-            if (progress == null) {
+            if (view != web || progress == null) {
                 return;
             }
             if (newProgress >= 100) {
@@ -1309,14 +1546,14 @@ public class BrowserActivity extends BaseActivity {
         if (lower.startsWith("http://") || lower.startsWith("https://")
                 || lower.startsWith("file:") || lower.startsWith("about:")
                 || lower.startsWith("javascript:") || lower.startsWith("data:")) {
-            loadUrl(v);
+            openUrlInNewPage(v);
             return;
         }
         if (looksLikeUrl(v)) {
-            loadUrl("https://" + v);
+            openUrlInNewPage("https://" + v);
             return;
         }
-        loadUrl(SEARCH_BING + Uri.encode(v));
+        openUrlInNewPage(SEARCH_BING + Uri.encode(v));
     }
 
     private boolean looksLikeUrl(String v) {
@@ -1338,10 +1575,12 @@ public class BrowserActivity extends BaseActivity {
         address.clearFocus();
         hideKeyboard();
         hideSnapshot();
+        restoreScrollOnBack = false;
         web.loadUrl(url);
     }
 
     private void loadHome() {
+        clearPageCache();
         markMode = false;
         autoHidden = false;
         lastPageScroll = 0;
@@ -1610,9 +1849,16 @@ public class BrowserActivity extends BaseActivity {
         }
     }
 
-    /** 网页滚动回调：仅悬浮模式下自动收放胶囊，避免 WebView 重排闪动。 */
+    /** 网页滚动回调：记录滚动位置，悬浮模式下自动收放胶囊。 */
     private void onPageScroll(float y) {
-        if (store == null || !store.autoHide() || !store.floatBars() || isHome()) {
+        if (!currentUrl.isEmpty() && !isHome()) {
+            if (scrollPositions.size() > 300) {
+                scrollPositions.clear();
+            }
+            scrollPositions.put(currentUrl, (int) y);
+        }
+        if (store == null || !store.autoHide() || !store.floatBars()
+                || isHome() || restoringScroll) {
             lastPageScroll = y;
             return;
         }
@@ -1793,10 +2039,17 @@ public class BrowserActivity extends BaseActivity {
     }
 
     private void applyUa() {
-        if (web == null) {
+        applyUaTo(web);
+        if (dock != null) {
+            applyDockIcons();
+        }
+    }
+
+    private void applyUaTo(WebView v) {
+        if (v == null) {
             return;
         }
-        WebSettings s = web.getSettings();
+        WebSettings s = v.getSettings();
         String mode = store.uaMode();
         if (BrowserStore.UA_DESKTOP.equals(mode)) {
             s.setUserAgentString(DESKTOP_UA);
@@ -1804,9 +2057,6 @@ public class BrowserActivity extends BaseActivity {
             s.setUserAgentString(WIN_CHROME_UA);
         } else {
             s.setUserAgentString(null);
-        }
-        if (dock != null) {
-            applyDockIcons();
         }
     }
 
@@ -2722,6 +2972,7 @@ public class BrowserActivity extends BaseActivity {
             WebSettings s = web.getSettings();
             s.setCacheMode(on ? WebSettings.LOAD_NO_CACHE : WebSettings.LOAD_DEFAULT);
             if (on) {
+                clearPageCache();
                 clearPrivateData();
                 web.clearHistory();
                 web.clearFormData();
@@ -3132,8 +3383,8 @@ public class BrowserActivity extends BaseActivity {
             hideKeyboard();
             return;
         }
-        if (web != null && web.canGoBack()) {
-            goBackWithSnapshot();
+        if (canGoBackAny()) {
+            navigateBack();
             return;
         }
         if (!isHome()) {
@@ -3149,6 +3400,7 @@ public class BrowserActivity extends BaseActivity {
         main.removeCallbacks(autoUploadTask);
         main.removeCallbacks(clipCheckTask);
         main.removeCallbacks(clipTipTimeout);
+        clearPageCache();
         if (web != null) {
             if (incognito) {
                 clearPrivateData();
