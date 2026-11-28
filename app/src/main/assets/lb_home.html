@@ -6,41 +6,113 @@
 <title>主页</title><style>
 :root{color-scheme:light dark}
 html,body{height:100%;margin:0;background:transparent}
-body{font-family:-apple-system,"PingFang SC","Noto Sans SC",sans-serif;color:#1F2329;display:flex;flex-direction:column;align-items:center;padding:92px 20px 104px;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{font-family:-apple-system,"PingFang SC","Noto Sans SC",sans-serif;color:#1F2329;display:flex;flex-direction:column;align-items:center;padding:92px 20px 104px;box-sizing:border-box;-webkit-tap-highlight-color:transparent;background-size:cover;background-position:center;background-repeat:no-repeat;overflow-y:auto}
+body.has-bg::before{content:"";position:fixed;inset:0;background:rgba(10,14,24,.30);pointer-events:none}
+body.has-bg{color:#fff}
+body.has-bg .search{background:rgba(18,22,30,.42);border-color:rgba(255,255,255,.22)}
+body.has-bg .quick a{background:rgba(18,22,30,.36);border-color:rgba(255,255,255,.18);color:#fff}
 @media (prefers-color-scheme:dark){body{color:#E6E8EB}}
-.logo{width:72px;height:72px;border-radius:25px;background:linear-gradient(145deg,#5B8DEF,#8F7BF6);display:flex;align-items:center;justify-content:center;box-shadow:0 10px 26px rgba(78,124,246,.32);font-size:24px;color:#fff;font-weight:700;letter-spacing:1px}
-h1{font-size:19px;margin:14px 0 4px;font-weight:700;letter-spacing:.5px}
-.sub{font-size:12px;opacity:.52;margin-bottom:22px;text-align:center}
-.search{width:100%;max-width:520px;display:flex;align-items:center;background:rgba(255,255,255,.66);border:1px solid rgba(255,255,255,.9);border-radius:20px;padding:5px 5px 5px 16px;box-shadow:0 8px 24px rgba(50,70,120,.10);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-sizing:border-box}
+.logo{width:72px;height:72px;border-radius:25px;background:linear-gradient(145deg,#5B8DEF,#8F7BF6);display:flex;align-items:center;justify-content:center;box-shadow:0 10px 26px rgba(78,124,246,.32);font-size:24px;color:#fff;font-weight:700;letter-spacing:1px;overflow:hidden;position:relative;z-index:1}
+.logo.custom{background:transparent;box-shadow:0 8px 22px rgba(0,0,0,.22)}
+.logo img{width:100%;height:100%;object-fit:cover;display:block}
+h1{font-size:19px;margin:14px 0 4px;font-weight:700;letter-spacing:.5px;position:relative;z-index:1}
+.sub{font-size:12px;opacity:.52;margin-bottom:22px;text-align:center;position:relative;z-index:1}
+.search{width:100%;max-width:520px;display:flex;align-items:center;background:rgba(255,255,255,.66);border:1px solid rgba(255,255,255,.9);border-radius:20px;padding:5px 5px 5px 16px;box-shadow:0 8px 24px rgba(50,70,120,.10);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-sizing:border-box;position:relative;z-index:1}
 @media (prefers-color-scheme:dark){.search{background:rgba(30,33,40,.55);border-color:rgba(255,255,255,.12)}}
 .search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font-size:15px;color:inherit;padding:10px 0}
 .search button{border:0;border-radius:15px;background:#4E7CF6;color:#fff;font-size:13.5px;font-weight:600;padding:10px 16px;margin-left:6px}
-.quick{width:100%;max-width:520px;display:grid;grid-template-columns:repeat(4,1fr);gap:9px;margin-top:20px}
-.quick a{display:flex;flex-direction:column;align-items:center;gap:6px;padding:13px 2px;border-radius:18px;background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.78);text-decoration:none;color:inherit;font-size:11.5px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+.quick{width:100%;max-width:520px;display:grid;grid-template-columns:repeat(4,1fr);gap:9px;margin-top:20px;position:relative;z-index:1}
+.quick a{display:flex;flex-direction:column;align-items:center;gap:6px;padding:13px 2px;border-radius:18px;background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.78);text-decoration:none;color:inherit;font-size:11.5px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);overflow:hidden}
 @media (prefers-color-scheme:dark){.quick a{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.08)}}
-.quick i{width:28px;height:28px;border-radius:9px;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:14px;font-weight:700;color:#fff}
-.b1{background:#4E7CF6}.b2{background:#E05252}.b3{background:#F2A33C}.b4{background:#3FB27F}
-.tip{margin-top:auto;font-size:11px;opacity:.38;text-align:center;line-height:1.7;padding-top:18px}
+.quick a.add{border-style:dashed;opacity:.85}
+.quick em{font-style:normal;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.quick i{width:28px;height:28px;border-radius:9px;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:14px;font-weight:700;color:#fff;overflow:hidden;flex:none}
+.quick i img{width:100%;height:100%;object-fit:cover;display:block}
+.tip{margin-top:auto;font-size:11px;opacity:.38;text-align:center;line-height:1.7;padding-top:18px;position:relative;z-index:1}
 </style>
 </head>
 <body>
-<div class="logo">ok</div>
+<div class="logo" id="logo">ok</div>
 <h1>OK浏览器</h1>
-<div class="sub">轻量 · 液态玻璃 · 广告可标记隐藏 · 视频可探测下载</div>
+<div class="sub" id="sub">轻量 · 液态玻璃 · 广告可标记隐藏 · 视频可探测下载</div>
 <form class="search" onsubmit="return goPage()">
 <input id="q" placeholder="搜索或输入网址" autocomplete="off" spellcheck="false">
 <button type="submit">前往</button>
 </form>
-<div class="quick">
-<a href="javascript:void(0)" onclick="openPage('https://www.baidu.com')"><i class="b1">百</i>百度</a>
-<a href="javascript:void(0)" onclick="openPage('https://www.bilibili.com')"><i class="b2">B</i>哔哩哔哩</a>
-<a href="javascript:void(0)" onclick="openPage('https://www.zhihu.com')"><i class="b3">知</i>知乎</a>
-<a href="javascript:void(0)" onclick="openPage('https://github.com')"><i class="b4">G</i>GitHub</a>
-</div>
-<div class="tip">长按底栏任意按钮可更换功能<br>菜单里可开启广告标记与网页切换</div>
+<div class="quick" id="quick"></div>
+<div class="tip" id="tip">长按底栏任意按钮可更换功能<br>长按主页书签可编辑或删除</div>
 <script>
-function openPage(u){try{LB.open(u)}catch(e){location.href=u}}
-function goPage(){var v=document.getElementById('q').value.trim();if(!v)return false;try{LB.search(v)}catch(e){}return false}
+var COLORS = ['#4E7CF6','#E05252','#F2A33C','#3FB27F','#8F7BF6','#4FB0C6'];
+function $(id){ return document.getElementById(id); }
+function openPage(u){ try{LB.open(u)}catch(e){location.href=u} }
+function goPage(){var v=$('q').value.trim();if(!v)return false;try{LB.search(v)}catch(e){}return false}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function bindLongPress(el, url, onTap){
+  var timer=null, fired=false;
+  el.addEventListener('touchstart',function(){ fired=false; timer=setTimeout(function(){ fired=true; try{LB.bookmarkMenu(url)}catch(e){} }, 520); },{passive:true});
+  function cancel(){ if(timer){ clearTimeout(timer); timer=null; } }
+  el.addEventListener('touchend',cancel);
+  el.addEventListener('touchmove',cancel,{passive:true});
+  el.addEventListener('touchcancel',cancel);
+  el.addEventListener('click',function(e){ e.preventDefault(); if(fired){ fired=false; return; } onTap(); });
+  el.addEventListener('contextmenu',function(e){
+    e.preventDefault();
+    cancel();
+    if(fired){ return; }
+    fired=true;
+    try{LB.bookmarkMenu(url)}catch(err){}
+  });
+}
+function renderBookmarks(list){
+  var box=$('quick');
+  box.innerHTML='';
+  list=list||[];
+  for(var i=0;i<list.length;i++){
+    (function(b,idx){
+      var a=document.createElement('a');
+      a.href='javascript:void(0)';
+      var icon = b.icon ? '<img src="'+esc(b.icon)+'">' : esc((b.title||'?').trim().charAt(0)||'?');
+      var bg = b.icon ? 'background:transparent' : ('background:'+COLORS[idx%COLORS.length]);
+      a.innerHTML='<i style="'+bg+'">'+icon+'</i><em>'+esc(b.title||b.url)+'</em>';
+      bindLongPress(a, b.url, function(){ openPage(b.url); });
+      box.appendChild(a);
+    })(list[i],i);
+  }
+  var add=document.createElement('a');
+  add.className='add';
+  add.href='javascript:void(0)';
+  add.innerHTML='<i style="background:rgba(120,130,150,.35)">+</i><em>添加书签</em>';
+  add.addEventListener('click',function(e){ e.preventDefault(); try{LB.addBookmark()}catch(err){} });
+  add.addEventListener('contextmenu',function(e){ e.preventDefault(); try{LB.addBookmark()}catch(err){} });
+  box.appendChild(add);
+}
+window.LB_APPLY=function(cfg){
+  try{
+    if(typeof cfg==='string'){ try{ cfg=JSON.parse(cfg); }catch(e){ cfg={}; } }
+    cfg = cfg || {};
+    if(cfg.wallpaper){
+      document.body.classList.add('has-bg');
+      document.body.style.backgroundImage='url("'+cfg.wallpaper+'")';
+    } else {
+      document.body.classList.remove('has-bg');
+      document.body.style.backgroundImage='';
+    }
+    $('sub').style.display = cfg.hideSub ? 'none' : '';
+    $('tip').style.display = cfg.hideTip ? 'none' : '';
+    var logo=$('logo');
+    if(cfg.logo){
+      logo.classList.add('custom');
+      logo.innerHTML='<img src="'+cfg.logo+'">';
+    } else {
+      logo.classList.remove('custom');
+      logo.textContent='ok';
+    }
+    if(cfg.searchName){
+      $('q').placeholder='在'+cfg.searchName+'搜索或输入网址';
+    }
+    renderBookmarks(cfg.bookmarks);
+  }catch(e){}
+};
 </script>
 </body>
 </html>

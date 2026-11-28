@@ -39,6 +39,9 @@ public class BrowserStore {
     private static final String KEY_RESTORE_LAST = "lb_restore_last";
     private static final String KEY_LAST_PAGE = "lb_last_page";
     private static final String KEY_DOWNLOAD_MODE = "lb_download_mode";
+    private static final String KEY_SEARCH_ENGINE = "lb_search_engine";
+    private static final String KEY_SEARCH_CUSTOM_NAME = "lb_search_custom_name";
+    private static final String KEY_SEARCH_CUSTOM_URL = "lb_search_custom_url";
 
     /** 下载方式：系统下载管理器 / 内置下载（二选一，默认内置）。 */
     public static final String DOWNLOAD_SYSTEM = "system";
@@ -68,6 +71,8 @@ public class BrowserStore {
         public final String url;
         public final String title;
         public final long time;
+        /** 自定义图标（data:image/... 或空串表示用首字）。 */
+        public String icon = "";
 
         Item(String url, String title, long time) {
             this.url = url;
@@ -103,7 +108,9 @@ public class BrowserStore {
                 if (url.isEmpty()) {
                     continue;
                 }
-                list.add(new Item(url, o.optString("t", url), o.optLong("time", 0)));
+                Item it = new Item(url, o.optString("t", url), o.optLong("time", 0));
+                it.icon = o.optString("i", "");
+                list.add(it);
             }
         } catch (Exception ignored) {
         }
@@ -118,6 +125,9 @@ public class BrowserStore {
                 o.put("u", it.url);
                 o.put("t", it.title);
                 o.put("time", it.time);
+                if (it.icon != null && !it.icon.isEmpty()) {
+                    o.put("i", it.icon);
+                }
                 arr.put(o);
             } catch (Exception ignored) {
             }
@@ -142,18 +152,47 @@ public class BrowserStore {
     }
 
     public void addBookmark(String url, String title) {
+        addBookmark(url, title, "");
+    }
+
+    public void addBookmark(String url, String title, String icon) {
         if (url == null || url.isEmpty() || url.startsWith("file:")) {
             return;
         }
         List<Item> list = bookmarks();
+        String keepIcon = icon == null ? "" : icon;
         for (int i = 0; i < list.size(); i++) {
             if (list.get(i).url.equals(url)) {
+                if (keepIcon.isEmpty()) {
+                    keepIcon = list.get(i).icon;
+                }
                 list.remove(i);
                 break;
             }
         }
-        list.add(0, new Item(url, title == null || title.isEmpty() ? url : title,
-                System.currentTimeMillis()));
+        Item it = new Item(url, title == null || title.isEmpty() ? url : title,
+                System.currentTimeMillis());
+        it.icon = keepIcon;
+        list.add(0, it);
+        write(KEY_BOOKMARKS, list);
+    }
+
+    /** 编辑书签：可改名称、地址与图标，地址变化时按旧地址定位。 */
+    public void updateBookmark(String oldUrl, String newUrl, String title, String icon) {
+        if (newUrl == null || newUrl.isEmpty()) {
+            return;
+        }
+        List<Item> list = bookmarks();
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).url.equals(oldUrl)) {
+                list.remove(i);
+                break;
+            }
+        }
+        Item it = new Item(newUrl, title == null || title.isEmpty() ? newUrl : title,
+                System.currentTimeMillis());
+        it.icon = icon == null ? "" : icon;
+        list.add(0, it);
         write(KEY_BOOKMARKS, list);
     }
 
@@ -421,6 +460,35 @@ public class BrowserStore {
                 DOWNLOAD_SYSTEM.equals(mode) ? DOWNLOAD_SYSTEM : DOWNLOAD_INTERNAL).apply();
     }
 
+    /** 搜索引擎：内置 key，或 custom 使用自定义名称与模板。 */
+    public String searchEngine() {
+        String v = prefs.getString(KEY_SEARCH_ENGINE, "bing");
+        return v == null || v.isEmpty() ? "bing" : v;
+    }
+
+    public void setSearchEngine(String key) {
+        prefs.edit().putString(KEY_SEARCH_ENGINE, key == null ? "bing" : key).apply();
+    }
+
+    public String customSearchName() {
+        String v = prefs.getString(KEY_SEARCH_CUSTOM_NAME, "");
+        return v == null ? "" : v;
+    }
+
+    public void setCustomSearchName(String name) {
+        prefs.edit().putString(KEY_SEARCH_CUSTOM_NAME, name == null ? "" : name).apply();
+    }
+
+    /** 自定义搜索地址模板，用 %s 表示关键词，也可直接作为前缀。 */
+    public String customSearchUrl() {
+        String v = prefs.getString(KEY_SEARCH_CUSTOM_URL, "");
+        return v == null ? "" : v;
+    }
+
+    public void setCustomSearchUrl(String url) {
+        prefs.edit().putString(KEY_SEARCH_CUSTOM_URL, url == null ? "" : url).apply();
+    }
+
     public String themeMode() {
         String mode = prefs.getString(KEY_THEME_MODE, THEME_SYSTEM);
         if (THEME_LIGHT.equals(mode) || THEME_DARK.equals(mode)) {
@@ -605,6 +673,9 @@ public class BrowserStore {
                 o.put("u", it.url);
                 o.put("t", it.title);
                 o.put("time", it.time);
+                if (it.icon != null && !it.icon.isEmpty()) {
+                    o.put("i", it.icon);
+                }
                 arr.put(o);
             } catch (Exception ignored) {
             }
@@ -685,7 +756,9 @@ public class BrowserStore {
             if (url.isEmpty()) {
                 continue;
             }
-            list.add(new Item(url, o.optString("t", url), o.optLong("time", 0)));
+            Item it = new Item(url, o.optString("t", url), o.optLong("time", 0));
+            it.icon = o.optString("i", "");
+            list.add(it);
         }
         return list;
     }

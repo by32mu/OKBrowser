@@ -12,6 +12,7 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -25,6 +26,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextPaint;
 import android.text.TextUtils;
+import android.util.Base64;
 import android.text.TextWatcher;
 import android.util.Rational;
 import android.view.Gravity;
@@ -69,10 +71,14 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -175,6 +181,30 @@ public class BrowserActivity extends BaseActivity {
     private ValueCallback<Uri[]> fileCallback;
     private ActivityResultLauncher<String[]> filePicker;
     private ActivityResultLauncher<String[]> scriptPicker;
+    private ActivityResultLauncher<String> wallpaperPicker;
+    private ActivityResultLauncher<String> logoPicker;
+    private ActivityResultLauncher<String> bookmarkIconPicker;
+
+    /** 正在编辑的书签：null 表示新增；图标暂存在 editingIcon。 */
+    private String editingBookmarkOldUrl;
+    private String editingIcon = "";
+    /** 选择图标前暂存输入框内容，选完回来不丢。 */
+    private String editingTitleDraft;
+    private String editingUrlDraft;
+    private static final String WALLPAPER_FILE = "lb_home_wallpaper.jpg";
+    private static final String LOGO_FILE = "lb_home_logo.png";
+
+    /** 内置搜索引擎：key、名称、地址前缀。 */
+    private static final String[][] SEARCH_ENGINES = {
+            {"bing", "必应", "https://www.bing.com/search?q="},
+            {"baidu", "百度", "https://www.baidu.com/s?wd="},
+            {"google", "谷歌", "https://www.google.com/search?q="},
+            {"sogou", "搜狗", "https://www.sogou.com/web?query="},
+            {"so360", "360 搜索", "https://www.so.com/s?q="},
+            {"shenma", "神马", "https://m.sm.cn/s?q="},
+            {"duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q="},
+            {"yandex", "Yandex", "https://yandex.com/search/?text="}
+    };
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -183,6 +213,7 @@ public class BrowserActivity extends BaseActivity {
         setContentView(R.layout.lb_activity_browser);
 
         store = new BrowserStore(this);
+        seedHomeBookmarksOnce();
         incognito = store.incognito();
         lastNightMode = nightMode();
         BrowserUi.setThemeContext(this);
@@ -206,6 +237,25 @@ public class BrowserActivity extends BaseActivity {
                 uri -> {
                     if (uri != null) {
                         importScriptFile(uri);
+                    }
+                });
+
+        wallpaperPicker = registerForActivityResult(new ActivityResultContracts.GetContent(),
+                uri -> {
+                    if (uri != null) {
+                        setHomeWallpaper(uri);
+                    }
+                });
+        logoPicker = registerForActivityResult(new ActivityResultContracts.GetContent(),
+                uri -> {
+                    if (uri != null) {
+                        setHomeLogo(uri);
+                    }
+                });
+        bookmarkIconPicker = registerForActivityResult(new ActivityResultContracts.GetContent(),
+                uri -> {
+                    if (uri != null) {
+                        setBookmarkIcon(uri);
                     }
                 });
 
@@ -1079,7 +1129,7 @@ public class BrowserActivity extends BaseActivity {
             if (isLink) {
                 loadUrl(url);
             } else {
-                openUrlInNewPage(SEARCH_BING + Uri.encode(text));
+                openUrlInNewPage(searchUrl(text));
             }
         });
         box.addView(open);
@@ -1362,6 +1412,10 @@ public class BrowserActivity extends BaseActivity {
         saveCurrentTab();
         applyBarSettings();
         updateVideoBadge();
+        // 切回缓存的主页时同步最新书签与壁纸
+        if (isHome()) {
+            applyHomeConfig();
+        }
     }
 
     private class Client extends WebViewClient {
@@ -1470,6 +1524,10 @@ public class BrowserActivity extends BaseActivity {
             }
             updateAddress(currentUrl);
             saveCurrentTab();
+            // 主页加载完成后应用壁纸、Logo、书签与搜索引擎
+            if (isHome()) {
+                applyHomeConfig();
+            }
             restoreScrollIfNeeded(view, url);
             hideSnapshot();
             if (progress != null) {
@@ -1615,7 +1673,7 @@ public class BrowserActivity extends BaseActivity {
             openUrlInNewPage("https://" + v);
             return;
         }
-        openUrlInNewPage(SEARCH_BING + Uri.encode(v));
+        openUrlInNewPage(searchUrl(v));
     }
 
     private boolean looksLikeUrl(String v) {
@@ -2013,6 +2071,26 @@ public class BrowserActivity extends BaseActivity {
         applyStatusBarColor(Color.TRANSPARENT, (r * 299 + g * 587 + b * 114) / 1000 > 150);
     }
 
+    /** 内置页面（下载页等）状态栏与页面顶部同色，保持沉浸效果。 */
+    private void applyInternalPageStatus() {
+        if (statusScrim != null) {
+            statusScrim.setBackgroundColor(BrowserUi.color(this, R.color.lb_bg_top));
+        }
+        applyStatusBarColor(Color.TRANSPARENT, !isNightTheme());
+    }
+
+    /** 关闭内置页面后恢复主页 / 网页的状态栏配色。 */
+    private void restorePageStatus() {
+        if (isHome()) {
+            resetStatusBar();
+            if (statusScrim != null) {
+                statusScrim.setBackgroundColor(Color.TRANSPARENT);
+            }
+        } else if (web != null) {
+            syncStatusBarTone(web);
+        }
+    }
+
     /** 取网页顶部实际渲染像素，渐变/图片背景的页面也能与状态栏无缝。 */
     private void sampleWebTopPixel(WebView view) {
         if (view == null || isHome()) {
@@ -2365,7 +2443,7 @@ public class BrowserActivity extends BaseActivity {
         BrowserUi.Panel p = BrowserUi.listPanel(this, "书签");
         if (list.isEmpty()) {
             p.body.addView(BrowserUi.row(this, "还没有书签",
-                    "打开网页后点右上角菜单即可收藏", null));
+                    "点下方「添加书签」，或在主页点 + 添加", null));
         }
         for (final BrowserStore.Item it : list) {
             LinearLayout row = BrowserUi.row(this, it.title, it.url, v -> {
@@ -2373,27 +2451,510 @@ public class BrowserActivity extends BaseActivity {
                 loadUrl(it.url);
             });
             row.setOnLongClickListener(v -> {
-                confirmDeleteBookmark(it, p);
+                p.dismiss();
+                editingIcon = it.icon;
+                editingTitleDraft = null;
+                editingUrlDraft = null;
+                showBookmarkEditDialog(it.url);
                 return true;
             });
             p.body.addView(row);
             p.body.addView(BrowserUi.divider(this));
         }
+        p.addAction("添加书签", BrowserUi.blue(this), v -> {
+            p.dismiss();
+            editingBookmarkOldUrl = null;
+            editingIcon = "";
+            editingTitleDraft = null;
+            editingUrlDraft = null;
+            showBookmarkEditDialog(null);
+        });
         p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
         p.show();
     }
 
-    private void confirmDeleteBookmark(BrowserStore.Item it, BrowserUi.Panel parent) {
-        BrowserUi.Panel p = BrowserUi.panel(this, "删除书签");
-        p.body.addView(BrowserUi.text(this, it.title + "\n" + it.url,
-                12.5f, BrowserUi.secondary(this), false));
-        p.addAction("取消", BrowserUi.secondary(this), v -> p.dismiss());
-        p.addAction("删除", BrowserUi.danger(this), v -> {
+    // ---------------- 主页定制（书签 / 壁纸 / Logo） ----------------
+
+    /** 首次升级时把原来主页的四个快捷入口放入书签，可直接编辑或删除。 */
+    private void seedHomeBookmarksOnce() {
+        if (store.prefs().getBoolean("lb_home_seeded", false)) {
+            return;
+        }
+        store.prefs().edit().putBoolean("lb_home_seeded", true).apply();
+        if (!store.bookmarks().isEmpty()) {
+            return;
+        }
+        store.addBookmark("https://github.com", "GitHub");
+        store.addBookmark("https://www.zhihu.com", "知乎");
+        store.addBookmark("https://www.bilibili.com", "哔哩哔哩");
+        store.addBookmark("https://www.baidu.com", "百度");
+    }
+
+    /** 主页网页发出的书签长按菜单。 */
+    private void showBookmarkMenu(final String url) {
+        BrowserStore.Item target = null;
+        for (BrowserStore.Item it : store.bookmarks()) {
+            if (it.url.equals(url)) {
+                target = it;
+                break;
+            }
+        }
+        if (target == null) {
+            return;
+        }
+        final BrowserStore.Item it = target;
+        BrowserUi.Panel p = BrowserUi.panel(this, it.title);
+        p.body.addView(BrowserUi.row(this, "打开", it.url, v -> {
+            p.dismiss();
+            loadUrl(it.url);
+        }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "编辑名称和链接", null, v -> {
+            p.dismiss();
+            editingIcon = it.icon;
+            editingTitleDraft = null;
+            editingUrlDraft = null;
+            showBookmarkEditDialog(it.url);
+        }));
+        p.body.addView(BrowserUi.row(this, "更换图标", null, v -> {
+            p.dismiss();
+            editingBookmarkOldUrl = it.url;
+            editingIcon = it.icon;
+            editingTitleDraft = null;
+            editingUrlDraft = null;
+            bookmarkIconPicker.launch("image/*");
+        }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "删除书签", null, v -> {
+            p.dismiss();
             store.removeBookmark(it.url);
             scheduleAutoUpload();
-            p.dismiss();
-            parent.dismiss();
+            refreshHomeBookmarks();
             toast("书签已删除");
+        }));
+        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.show();
+    }
+
+    /** 添加 / 编辑书签弹窗：名称、网址、自定义图标。 */
+    private void showBookmarkEditDialog(@Nullable final String oldUrl) {
+        final boolean isNew = oldUrl == null;
+        editingBookmarkOldUrl = oldUrl;
+        String title = "";
+        String url = "";
+        if (!isNew) {
+            for (BrowserStore.Item it : store.bookmarks()) {
+                if (it.url.equals(oldUrl)) {
+                    title = it.title;
+                    url = it.url;
+                    if (editingIcon == null || editingIcon.isEmpty()) {
+                        editingIcon = it.icon;
+                    }
+                    break;
+                }
+            }
+        }
+        // 选图前填了一半的内容优先
+        if (editingTitleDraft != null) {
+            title = editingTitleDraft;
+            editingTitleDraft = null;
+        }
+        if (editingUrlDraft != null) {
+            url = editingUrlDraft;
+            editingUrlDraft = null;
+        }
+        BrowserUi.Panel p = BrowserUi.panel(this, isNew ? "添加书签" : "编辑书签");
+        final EditText titleField = davField("名称", title, false);
+        final EditText urlField = davField("网址，如 https://www.baidu.com", url, false);
+        p.body.addView(titleField);
+        p.body.addView(urlField);
+        p.body.addView(BrowserUi.rowAction(this, "书签图标",
+                editingIcon == null || editingIcon.isEmpty()
+                        ? "默认显示名称首字" : "已选择自定义图片",
+                "选择图片", BrowserUi.blue(this), v -> {
+                    editingTitleDraft = titleField.getText().toString();
+                    editingUrlDraft = urlField.getText().toString();
+                    p.dismiss();
+                    bookmarkIconPicker.launch("image/*");
+                }));
+        p.addAction("取消", BrowserUi.secondary(this), v -> p.dismiss());
+        if (!isNew) {
+            p.addAction("删除", BrowserUi.danger(this), v -> {
+                store.removeBookmark(oldUrl);
+                scheduleAutoUpload();
+                p.dismiss();
+                refreshHomeBookmarks();
+                toast("书签已删除");
+            });
+        }
+        p.addAction("保存", BrowserUi.blue(this), v -> {
+            String u = normalizeLink(urlField.getText().toString().trim());
+            String t = titleField.getText().toString().trim();
+            if (u.isEmpty()) {
+                toast("请填写网址");
+                return;
+            }
+            String icon = editingIcon == null ? "" : editingIcon;
+            if (isNew) {
+                store.addBookmark(u, t, icon);
+            } else {
+                store.updateBookmark(oldUrl, u, t, icon);
+            }
+            scheduleAutoUpload();
+            p.dismiss();
+            refreshHomeBookmarks();
+            toast(isNew ? "书签已添加" : "书签已修改");
+        });
+        p.show();
+    }
+
+    /** 选择书签图标后回到编辑弹窗。 */
+    private void setBookmarkIcon(Uri uri) {
+        byte[] data = compressImage(uri, 128, 88, false);
+        if (data == null) {
+            toast("无法读取图片");
+            return;
+        }
+        editingIcon = "data:image/jpeg;base64," + Base64.encodeToString(data, Base64.NO_WRAP);
+        showBookmarkEditDialog(editingBookmarkOldUrl);
+    }
+
+    /** 主页（书签网格）刷新；不在主页时忽略。 */
+    private void refreshHomeBookmarks() {
+        applyHomeConfig();
+    }
+
+    private String normalizeLink(String v) {
+        if (v == null) {
+            return "";
+        }
+        v = v.trim();
+        if (v.isEmpty()) {
+            return "";
+        }
+        String lower = v.toLowerCase(Locale.US);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return v;
+        }
+        if (lower.startsWith("javascript:") || lower.startsWith("data:")) {
+            return "";
+        }
+        if (lower.startsWith("www.") || looksLikeUrl(v)) {
+            return "https://" + v;
+        }
+        return v;
+    }
+
+    private File wallpaperFile() {
+        return new File(getFilesDir(), WALLPAPER_FILE);
+    }
+
+    private File logoFile() {
+        return new File(getFilesDir(), LOGO_FILE);
+    }
+
+    private void setHomeWallpaper(Uri uri) {
+        byte[] data = compressImage(uri, 1280, 78, false);
+        if (data == null) {
+            toast("无法读取图片");
+            return;
+        }
+        try {
+            writeFile(wallpaperFile(), data);
+            toast("壁纸已更换");
+            applyHomeConfig();
+        } catch (Exception e) {
+            toast("设置壁纸失败");
+        }
+    }
+
+    private void setHomeLogo(Uri uri) {
+        byte[] data = compressImage(uri, 256, 100, true);
+        if (data == null) {
+            toast("无法读取图片");
+            return;
+        }
+        try {
+            writeFile(logoFile(), data);
+            toast("Logo 已更换");
+            applyHomeConfig();
+        } catch (Exception e) {
+            toast("设置 Logo 失败");
+        }
+    }
+
+    private void writeFile(File f, byte[] data) throws Exception {
+        FileOutputStream out = new FileOutputStream(f);
+        out.write(data);
+        out.close();
+    }
+
+    /** 读取图片并按最长边压缩，png=true 保留透明。 */
+    private byte[] compressImage(Uri uri, int maxSide, int quality, boolean png) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) {
+                return null;
+            }
+            BitmapFactory.decodeStream(in, null, bounds);
+            in.close();
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return null;
+            }
+            int sample = 1;
+            while (Math.max(bounds.outWidth / sample, bounds.outHeight / sample) > maxSide * 2) {
+                sample *= 2;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            in = getContentResolver().openInputStream(uri);
+            Bitmap bmp = BitmapFactory.decodeStream(in, null, opts);
+            if (in != null) {
+                in.close();
+            }
+            if (bmp == null) {
+                return null;
+            }
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            float scale = Math.min(1f, maxSide / (float) Math.max(w, h));
+            if (scale < 1f) {
+                Bitmap scaled = Bitmap.createScaledBitmap(bmp,
+                        Math.max(1, Math.round(w * scale)),
+                        Math.max(1, Math.round(h * scale)), true);
+                if (scaled != bmp) {
+                    bmp.recycle();
+                }
+                bmp = scaled;
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            if (png) {
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
+            } else {
+                bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+            }
+            bmp.recycle();
+            return bos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String fileDataUri(File f, String mime) {
+        if (f == null || !f.exists() || f.length() <= 0) {
+            return "";
+        }
+        try {
+            byte[] data = new byte[(int) f.length()];
+            FileInputStream in = new FileInputStream(f);
+            int off = 0;
+            int n;
+            while (off < data.length && (n = in.read(data, off, data.length - off)) > 0) {
+                off += n;
+            }
+            in.close();
+            return "data:" + mime + ";base64,"
+                    + Base64.encodeToString(data, Base64.NO_WRAP);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 把壁纸、Logo、书签与搜索引擎应用到主页网页。 */
+    private void applyHomeConfig() {
+        if (web == null || !isHome()) {
+            return;
+        }
+        try {
+            JSONObject cfg = new JSONObject();
+            String wallpaper = fileDataUri(wallpaperFile(), "image/jpeg");
+            String logo = fileDataUri(logoFile(), "image/png");
+            cfg.put("wallpaper", wallpaper);
+            cfg.put("logo", logo);
+            // 自定义壁纸时隐藏顶部说明与底部提示文字
+            cfg.put("hideSub", !wallpaper.isEmpty());
+            cfg.put("hideTip", !wallpaper.isEmpty());
+            cfg.put("searchName", searchEngineName());
+            JSONArray arr = new JSONArray();
+            for (BrowserStore.Item it : store.bookmarks()) {
+                JSONObject o = new JSONObject();
+                o.put("title", it.title);
+                o.put("url", it.url);
+                o.put("icon", it.icon == null ? "" : it.icon);
+                arr.put(o);
+            }
+            cfg.put("bookmarks", arr);
+            web.evaluateJavascript("window.LB_APPLY&&LB_APPLY("
+                    + JSONObject.quote(cfg.toString()) + ")", null);
+            // 有壁纸时状态栏取壁纸顶部颜色，和网页画面无缝衔接
+            updateHomeStatus(wallpaper.isEmpty());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void updateHomeStatus(boolean noWallpaper) {
+        if (statusScrim == null) {
+            return;
+        }
+        if (noWallpaper) {
+            resetStatusBar();
+            statusScrim.setBackgroundColor(Color.TRANSPARENT);
+            return;
+        }
+        int color = wallpaperTopColor();
+        if (color == 0) {
+            return;
+        }
+        statusScrim.setBackgroundColor(color);
+        int lum = (Color.red(color) * 299 + Color.green(color) * 587
+                + Color.blue(color) * 114) / 1000;
+        applyStatusBarColor(Color.TRANSPARENT, lum > 150);
+    }
+
+    /** 取壁纸顶部像素，叠加与网页一致的 30% 暗色蒙层。 */
+    private int wallpaperTopColor() {
+        File f = wallpaperFile();
+        if (!f.exists()) {
+            return 0;
+        }
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inSampleSize = 8;
+            Bitmap bmp = BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            if (bmp == null) {
+                return 0;
+            }
+            int x = bmp.getWidth() / 2;
+            int y = Math.min(2, bmp.getHeight() - 1);
+            int c = bmp.getPixel(x, y);
+            bmp.recycle();
+            int r = (int) (Color.red(c) * 0.7f + 10 * 0.3f);
+            int g = (int) (Color.green(c) * 0.7f + 14 * 0.3f);
+            int b = (int) (Color.blue(c) * 0.7f + 24 * 0.3f);
+            return Color.rgb(r, g, b);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /** 主页外观设置：壁纸、Logo、恢复默认。 */
+    private void showHomeAppearancePanel() {
+        final boolean hasWall = wallpaperFile().exists();
+        final boolean hasLogo = logoFile().exists();
+        BrowserUi.Panel p = BrowserUi.panel(this, "主页外观");
+        p.body.addView(BrowserUi.rowAction(this, "主页壁纸",
+                hasWall ? "已设置自定义壁纸" : "默认液态渐变背景",
+                hasWall ? "更换" : "选择", BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    wallpaperPicker.launch("image/*");
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowAction(this, "主页 Logo",
+                hasLogo ? "已设置自定义 Logo" : "默认 ok 图标",
+                hasLogo ? "更换" : "选择", BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    logoPicker.launch("image/*");
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowAction(this, "恢复默认外观",
+                "清除自定义壁纸与 Logo", "恢复", BrowserUi.secondary(this), v -> {
+                    wallpaperFile().delete();
+                    logoFile().delete();
+                    p.dismiss();
+                    toast("已恢复默认外观");
+                    applyHomeConfig();
+                }));
+        p.body.addView(BrowserUi.sectionLabel(this,
+                "设置壁纸后会隐藏主页顶部的说明文字和底部提示，保持画面干净"));
+        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.show();
+    }
+
+    // ---------------- 搜索引擎 ----------------
+
+    private String searchEngineName() {
+        String key = store.searchEngine();
+        if ("custom".equals(key)) {
+            String n = store.customSearchName();
+            return n.isEmpty() ? "自定义" : n;
+        }
+        for (String[] e : SEARCH_ENGINES) {
+            if (e[0].equals(key)) {
+                return e[1];
+            }
+        }
+        return "必应";
+    }
+
+    private String searchUrl(String q) {
+        String encoded = Uri.encode(q);
+        String key = store.searchEngine();
+        if ("custom".equals(key)) {
+            String tpl = store.customSearchUrl();
+            if (!tpl.isEmpty()) {
+                return tpl.contains("%s") ? tpl.replace("%s", encoded) : tpl + encoded;
+            }
+            return SEARCH_BING + encoded;
+        }
+        for (String[] e : SEARCH_ENGINES) {
+            if (e[0].equals(key)) {
+                return e[2] + encoded;
+            }
+        }
+        return SEARCH_BING + encoded;
+    }
+
+    private void showSearchEnginePanel() {
+        final String current = store.searchEngine();
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "搜索引擎");
+        for (final String[] e : SEARCH_ENGINES) {
+            p.body.addView(BrowserUi.rowAction(this, e[1], e[2],
+                    e[0].equals(current) ? "使用中" : "设为",
+                    e[0].equals(current) ? BrowserUi.blue(this) : BrowserUi.secondary(this),
+                    v -> {
+                        store.setSearchEngine(e[0]);
+                        p.dismiss();
+                        toast("搜索引擎：" + e[1]);
+                        applyHomeConfig();
+                    }));
+            p.body.addView(BrowserUi.divider(this));
+        }
+        p.body.addView(BrowserUi.rowAction(this, "自定义",
+                store.customSearchUrl().isEmpty()
+                        ? "设置名称与搜索地址模板" : store.customSearchUrl(),
+                "custom".equals(current) ? "使用中" : "设置",
+                BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    showCustomSearchPanel();
+                }));
+        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.show();
+    }
+
+    private void showCustomSearchPanel() {
+        BrowserUi.Panel p = BrowserUi.panel(this, "自定义搜索引擎");
+        final EditText name = davField("名称，如 夸克", store.customSearchName(), false);
+        final EditText tpl = davField("搜索地址，用 %s 代替关键词", store.customSearchUrl(), false);
+        p.body.addView(name);
+        p.body.addView(tpl);
+        p.body.addView(BrowserUi.sectionLabel(this,
+                "示例：https://www.baidu.com/s?wd=%s，也可以直接填写地址前缀"));
+        p.addAction("取消", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addAction("保存并使用", BrowserUi.blue(this), v -> {
+            String n = name.getText().toString().trim();
+            String t = tpl.getText().toString().trim();
+            if (t.isEmpty()) {
+                toast("请填写搜索地址");
+                return;
+            }
+            store.setCustomSearchName(n);
+            store.setCustomSearchUrl(t);
+            store.setSearchEngine("custom");
+            p.dismiss();
+            toast("已使用自定义搜索引擎");
+            applyHomeConfig();
         });
         p.show();
     }
@@ -2448,6 +3009,20 @@ public class BrowserActivity extends BaseActivity {
                     updateAddress(currentUrl);
                     toast(toTitle ? "地址栏显示网页名称" : "地址栏显示网址");
                     p.dismiss();
+                }));
+        p.body.addView(BrowserUi.rowAction(this, "搜索引擎",
+                "搜索、主页搜索框与复制文字搜索都会使用",
+                searchEngineName(),
+                BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    showSearchEnginePanel();
+                }));
+        p.body.addView(BrowserUi.rowAction(this, "主页外观",
+                "更换主页壁纸与 Logo",
+                wallpaperFile().exists() || logoFile().exists() ? "已自定义" : "默认",
+                BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    showHomeAppearancePanel();
                 }));
         p.body.addView(BrowserUi.divider(this));
         final boolean bookmarked = store.isBookmarked(currentUrl);
@@ -3822,6 +4397,7 @@ public class BrowserActivity extends BaseActivity {
         content.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         downloadPage = page;
+        applyInternalPageStatus();
         updateDownloadChips();
         refreshDownloadList();
     }
@@ -3838,6 +4414,7 @@ public class BrowserActivity extends BaseActivity {
         downloadListBox = null;
         downloadChipRow = null;
         downloadSearch = null;
+        restorePageStatus();
     }
 
     private void updateDownloadChips() {
@@ -4446,6 +5023,22 @@ public class BrowserActivity extends BaseActivity {
         @JavascriptInterface
         public void search(final String q) {
             main.post(() -> navigate(q));
+        }
+
+        @JavascriptInterface
+        public void bookmarkMenu(final String url) {
+            main.post(() -> showBookmarkMenu(url));
+        }
+
+        @JavascriptInterface
+        public void addBookmark() {
+            main.post(() -> {
+                editingBookmarkOldUrl = null;
+                editingIcon = "";
+                editingTitleDraft = null;
+                editingUrlDraft = null;
+                showBookmarkEditDialog(null);
+            });
         }
 
         @JavascriptInterface
