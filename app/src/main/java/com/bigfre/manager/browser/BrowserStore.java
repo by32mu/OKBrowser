@@ -73,6 +73,8 @@ public class BrowserStore {
         public final long time;
         /** 自定义图标（data:image/... 或空串表示用首字）。 */
         public String icon = "";
+        /** 是否显示在主页书签网格。 */
+        public boolean home = true;
 
         Item(String url, String title, long time) {
             this.url = url;
@@ -110,6 +112,7 @@ public class BrowserStore {
                 }
                 Item it = new Item(url, o.optString("t", url), o.optLong("time", 0));
                 it.icon = o.optString("i", "");
+                it.home = o.optInt("h", 1) != 0;
                 list.add(it);
             }
         } catch (Exception ignored) {
@@ -128,6 +131,7 @@ public class BrowserStore {
                 if (it.icon != null && !it.icon.isEmpty()) {
                     o.put("i", it.icon);
                 }
+                o.put("h", it.home ? 1 : 0);
                 arr.put(o);
             } catch (Exception ignored) {
             }
@@ -161,11 +165,13 @@ public class BrowserStore {
         }
         List<Item> list = bookmarks();
         String keepIcon = icon == null ? "" : icon;
+        boolean keepHome = true;
         for (int i = 0; i < list.size(); i++) {
             if (list.get(i).url.equals(url)) {
                 if (keepIcon.isEmpty()) {
                     keepIcon = list.get(i).icon;
                 }
+                keepHome = list.get(i).home;
                 list.remove(i);
                 break;
             }
@@ -173,6 +179,7 @@ public class BrowserStore {
         Item it = new Item(url, title == null || title.isEmpty() ? url : title,
                 System.currentTimeMillis());
         it.icon = keepIcon;
+        it.home = keepHome;
         list.add(0, it);
         write(KEY_BOOKMARKS, list);
     }
@@ -183,8 +190,10 @@ public class BrowserStore {
             return;
         }
         List<Item> list = bookmarks();
+        boolean keepHome = true;
         for (int i = 0; i < list.size(); i++) {
             if (list.get(i).url.equals(oldUrl)) {
+                keepHome = list.get(i).home;
                 list.remove(i);
                 break;
             }
@@ -192,8 +201,25 @@ public class BrowserStore {
         Item it = new Item(newUrl, title == null || title.isEmpty() ? newUrl : title,
                 System.currentTimeMillis());
         it.icon = icon == null ? "" : icon;
+        it.home = keepHome;
         list.add(0, it);
         write(KEY_BOOKMARKS, list);
+    }
+
+    /** 设置书签是否显示在主页。 */
+    public void setBookmarkHome(String url, boolean home) {
+        List<Item> list = bookmarks();
+        boolean changed = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).url.equals(url)) {
+                list.get(i).home = home;
+                changed = true;
+                break;
+            }
+        }
+        if (changed) {
+            write(KEY_BOOKMARKS, list);
+        }
     }
 
     public void removeBookmark(String url) {
@@ -676,6 +702,7 @@ public class BrowserStore {
                 if (it.icon != null && !it.icon.isEmpty()) {
                     o.put("i", it.icon);
                 }
+                o.put("h", it.home ? 1 : 0);
                 arr.put(o);
             } catch (Exception ignored) {
             }
@@ -758,6 +785,7 @@ public class BrowserStore {
             }
             Item it = new Item(url, o.optString("t", url), o.optLong("time", 0));
             it.icon = o.optString("i", "");
+            it.home = o.optInt("h", 1) != 0;
             list.add(it);
         }
         return list;

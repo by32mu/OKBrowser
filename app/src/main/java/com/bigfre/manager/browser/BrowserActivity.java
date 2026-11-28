@@ -2446,10 +2446,11 @@ public class BrowserActivity extends BaseActivity {
                     "点下方「添加书签」，或在主页点 + 添加", null));
         }
         for (final BrowserStore.Item it : list) {
-            LinearLayout row = BrowserUi.row(this, it.title, it.url, v -> {
-                p.dismiss();
-                loadUrl(it.url);
-            });
+            LinearLayout row = BrowserUi.row(this, it.title,
+                    it.url + (it.home ? " · 已在主页" : ""), v -> {
+                        p.dismiss();
+                        loadUrl(it.url);
+                    });
             row.setOnLongClickListener(v -> {
                 p.dismiss();
                 editingIcon = it.icon;
@@ -2525,6 +2526,12 @@ public class BrowserActivity extends BaseActivity {
             bookmarkIconPicker.launch("image/*");
         }));
         p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "从主页移除", "仍保留在书签列表", v -> {
+            p.dismiss();
+            store.setBookmarkHome(it.url, false);
+            refreshHomeBookmarks();
+            toast("已从主页移除");
+        }));
         p.body.addView(BrowserUi.row(this, "删除书签", null, v -> {
             p.dismiss();
             store.removeBookmark(it.url);
@@ -2536,9 +2543,69 @@ public class BrowserActivity extends BaseActivity {
         p.show();
     }
 
+    /** 主页「+」：新建书签，或从已有书签里挑选添加到主页。 */
+    private void showHomeAddBookmarkPanel() {
+        BrowserUi.Panel p = BrowserUi.panel(this, "添加书签");
+        p.body.addView(BrowserUi.row(this, "新建书签", "输入名称、网址并选择图标", v -> {
+            p.dismiss();
+            editingBookmarkOldUrl = null;
+            editingIcon = "";
+            editingTitleDraft = null;
+            editingUrlDraft = null;
+            showBookmarkEditDialog(null);
+        }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "从已添加的书签选择",
+                "把书签列表里的书签放到主页", v -> {
+                    p.dismiss();
+                    showHomeBookmarkPicker();
+                }));
+        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.show();
+    }
+
+    /** 选择不在主页上的已有书签，加入主页网格。 */
+    private void showHomeBookmarkPicker() {
+        List<BrowserStore.Item> candidates = new ArrayList<>();
+        for (BrowserStore.Item it : store.bookmarks()) {
+            if (!it.home) {
+                candidates.add(it);
+            }
+        }
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "选择书签");
+        if (candidates.isEmpty()) {
+            p.body.addView(BrowserUi.row(this, "没有可添加的书签",
+                    "书签列表里的书签都已在主页", null));
+        }
+        for (final BrowserStore.Item it : candidates) {
+            p.body.addView(BrowserUi.rowAction(this, it.title, it.url,
+                    "添加", BrowserUi.blue(this), v -> {
+                        store.setBookmarkHome(it.url, true);
+                        refreshHomeBookmarks();
+                        p.dismiss();
+                        toast("已添加到主页");
+                        showHomeBookmarkPicker();
+                    }));
+            p.body.addView(BrowserUi.divider(this));
+        }
+        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.show();
+    }
+
+    private boolean isBookmarkOnHome(String url) {
+        if (url == null) {
+            return false;
+        }
+        for (BrowserStore.Item it : store.bookmarks()) {
+            if (it.url.equals(url)) {
+                return it.home;
+            }
+        }
+        return false;
+    }
+
     /** 添加 / 编辑书签弹窗：名称、网址、自定义图标。 */
-    private void showBookmarkEditDialog(@Nullable final String oldUrl) {
-        final boolean isNew = oldUrl == null;
+    private void showBookmarkEditDialog(@Nullable final String oldUrl) {        final boolean isNew = oldUrl == null;
         editingBookmarkOldUrl = oldUrl;
         String title = "";
         String url = "";
@@ -2577,6 +2644,19 @@ public class BrowserActivity extends BaseActivity {
                     p.dismiss();
                     bookmarkIconPicker.launch("image/*");
                 }));
+        if (!isNew) {
+            final boolean onHome = isBookmarkOnHome(oldUrl);
+            p.body.addView(BrowserUi.divider(this));
+            p.body.addView(BrowserUi.rowAction(this, "显示在主页",
+                    onHome ? "当前已显示在主页书签" : "把这本书签放到主页",
+                    onHome ? "移除" : "添加",
+                    BrowserUi.blue(this), v -> {
+                        store.setBookmarkHome(oldUrl, !onHome);
+                        p.dismiss();
+                        refreshHomeBookmarks();
+                        toast(onHome ? "已从主页移除" : "已添加到主页");
+                    }));
+        }
         p.addAction("取消", BrowserUi.secondary(this), v -> p.dismiss());
         if (!isNew) {
             p.addAction("删除", BrowserUi.danger(this), v -> {
@@ -2779,6 +2859,9 @@ public class BrowserActivity extends BaseActivity {
             cfg.put("searchName", searchEngineName());
             JSONArray arr = new JSONArray();
             for (BrowserStore.Item it : store.bookmarks()) {
+                if (!it.home) {
+                    continue;
+                }
                 JSONObject o = new JSONObject();
                 o.put("title", it.title);
                 o.put("url", it.url);
@@ -5032,13 +5115,7 @@ public class BrowserActivity extends BaseActivity {
 
         @JavascriptInterface
         public void addBookmark() {
-            main.post(() -> {
-                editingBookmarkOldUrl = null;
-                editingIcon = "";
-                editingTitleDraft = null;
-                editingUrlDraft = null;
-                showBookmarkEditDialog(null);
-            });
+            main.post(() -> showHomeAddBookmarkPanel());
         }
 
         @JavascriptInterface
