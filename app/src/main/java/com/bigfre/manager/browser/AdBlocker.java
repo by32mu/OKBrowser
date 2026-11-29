@@ -167,6 +167,11 @@ public final class AdBlocker {
         saveRules(c, all);
     }
 
+    /** 清空所有站点的标记规则。 */
+    public static void clearAll(Context c) {
+        saveRules(c, new JSONObject());
+    }
+
     public static int totalRuleCount(Context c) {
         JSONObject all = readRules(c);
         int n = 0;
@@ -191,5 +196,63 @@ public final class AdBlocker {
             sb.append(s).append("{display:none !important;}\n");
         }
         return sb.toString();
+    }
+
+    /** 导出全部标记规则（{域名:[选择器]}），供 WebDAV 备份。 */
+    public static JSONObject exportRules(Context c) {
+        return readRules(c);
+    }
+
+    /**
+     * 合并云端规则：同一域名下的选择器取并集，本地已有规则保留。
+     * @return 新加入的选择器数量
+     */
+    public static int mergeRules(Context c, JSONObject remote) {
+        if (remote == null) {
+            return 0;
+        }
+        JSONObject all = readRules(c);
+        int added = 0;
+        Iterator<String> hosts = remote.keys();
+        while (hosts.hasNext()) {
+            String host = hosts.next();
+            JSONArray incoming = remote.optJSONArray(host);
+            if (incoming == null) {
+                continue;
+            }
+            JSONArray cur = all.optJSONArray(host);
+            if (cur == null) {
+                cur = new JSONArray();
+            }
+            boolean changed = false;
+            for (int i = 0; i < incoming.length(); i++) {
+                String selector = incoming.optString(i, "");
+                if (selector.isEmpty()) {
+                    continue;
+                }
+                boolean exists = false;
+                for (int j = 0; j < cur.length(); j++) {
+                    if (selector.equals(cur.optString(j))) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    cur.put(selector);
+                    changed = true;
+                    added++;
+                }
+            }
+            if (changed) {
+                try {
+                    all.put(host, cur);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (added > 0) {
+            saveRules(c, all);
+        }
+        return added;
     }
 }

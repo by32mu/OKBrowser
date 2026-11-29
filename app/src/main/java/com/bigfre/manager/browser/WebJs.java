@@ -185,7 +185,16 @@ public final class WebJs {
                 if (!sel) { return; }
                 var txt = '';
                 try { txt = (t.textContent || '').substring(0, 40); } catch (err) {}
-                try { LB.mark(sel, (t.tagName || '').toLowerCase(), txt); } catch (err) {}
+                var bl = 0, bt = 0, bw = 0, bh = 0;
+                try {
+                  var r = t.getBoundingClientRect();
+                  bl = r.left; bt = r.top; bw = r.width; bh = r.height;
+                } catch (err) {}
+                try {
+                  LB.markBox(sel, (t.tagName || '').toLowerCase(), txt, bl, bt, bw, bh);
+                } catch (err) {
+                  try { LB.mark(sel, (t.tagName || '').toLowerCase(), txt); } catch (e) {}
+                }
               }
               document.addEventListener('touchstart', function(e){
                 if (!window.__lbMarkMode) { return; }
@@ -280,12 +289,58 @@ public final class WebJs {
                 return parts.join(' > ');
               }
 
+              function lbWinY(){
+                return window.pageYOffset || document.documentElement.scrollTop
+                        || document.body.scrollTop || 0;
+              }
+              // 滚动上报按帧合并：每个 scroll 事件都跨一次 JS 桥会让长页面明显发涩
+              var lbScrollY = -1;
+              var lbScrollDelta = 0;
+              var lbScrollPending = false;
+              function lbFlushScroll(){
+                lbScrollPending = false;
+                var y = lbScrollY < 0 ? lbWinY() : lbScrollY;
+                var d = lbScrollDelta;
+                lbScrollDelta = 0;
+                lbScrollY = -1;
+                try { LB.scroll(y, d); } catch (e) {}
+              }
+              function lbReportScroll(y, d){
+                if (typeof y === 'number' && y >= 0) { lbScrollY = y; }
+                if (d) { lbScrollDelta += d; }
+                if (lbScrollPending) { return; }
+                lbScrollPending = true;
+                try {
+                  requestAnimationFrame(lbFlushScroll);
+                } catch (e) {
+                  lbFlushScroll();
+                }
+              }
               try {
                 window.addEventListener('scroll', function(){
-                  try {
-                    LB.scroll(window.pageYOffset || document.documentElement.scrollTop || 0);
-                  } catch (e) {}
+                  lbReportScroll(lbWinY(), 0);
                 }, { passive: true });
+              } catch (e) {}
+              // 很多 H5 的正文在内部容器里滚，scroll 事件不冒泡但会被捕获阶段收到。
+              // 容器只累计增量，窗口位置仍由上面的 window 滚动上报。
+              try {
+                document.addEventListener('scroll', function(e){
+                  try {
+                    var t = e.target;
+                    if (!t || t.nodeType !== 1 || t === document.body
+                            || t === document.documentElement) { return; }
+                    var cur = t.scrollTop || 0;
+                    var prev = t.__lbLastScrollTop;
+                    if (typeof prev !== 'number') {
+                      t.__lbLastScrollTop = cur;
+                      return;
+                    }
+                    var delta = cur - prev;
+                    t.__lbLastScrollTop = cur;
+                    if (Math.abs(delta) < 1) { return; }
+                    lbReportScroll(-1, delta);
+                  } catch (e) {}
+                }, true);
               } catch (e) {}
 
               setInterval(lbScan, 1500);

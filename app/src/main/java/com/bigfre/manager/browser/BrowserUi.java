@@ -174,6 +174,9 @@ public final class BrowserUi {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         alp.leftMargin = dp(c, 8);
         row.addView(a, alp);
+        // 整行都可点，避免只有右侧小字能触发
+        row.setClickable(true);
+        row.setOnClickListener(onAction);
         return row;
     }
 

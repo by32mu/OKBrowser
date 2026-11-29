@@ -1,6 +1,7 @@
 package com.bigfre.manager.browser;
 
 import android.annotation.SuppressLint;
+import android.app.Dialog;
 import android.app.DownloadManager;
 import android.app.PictureInPictureParams;
 import android.content.ClipData;
@@ -13,7 +14,9 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Rect;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -36,6 +39,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.Window;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
@@ -80,10 +84,14 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -152,6 +160,10 @@ public class BrowserActivity extends BaseActivity {
     private String currentUrl = "";
     private String currentTitle = "";
     private boolean markMode;
+    /** 标记广告管理页里勾选的站点，重建面板时保留。 */
+    private final LinkedHashSet<String> adCheckedHosts = new LinkedHashSet<>();
+    /** 规则列表里勾选的规则（当前站点内），重建面板时保留。 */
+    private final LinkedHashSet<String> adCheckedRules = new LinkedHashSet<>();
     private boolean incognito;
     private boolean autoHidden;
     /** 返回/前进时若胶囊是滑动隐藏的，新页面加载后继续保持隐藏。 */
@@ -177,6 +189,27 @@ public class BrowserActivity extends BaseActivity {
     private int topBarHeight;
     private int dockHeight;
     private boolean fullscreenShowing;
+    /** 累计滚动位移，达到阈值才收放胶囊（站点往往每次只滚几像素）。 */
+    private float pendingScrollDy;
+    private long lastJsScrollAt;
+    /** 最后一次手指按下/移动时间：只有用户真的在滑才收放胶囊，页面程序化滚动不算。 */
+    private long lastTouchAt;
+    /** 非全屏时定时采样网页顶部颜色，H5 单页应用切换页面/换肤也能跟上。 */
+    private final Runnable scrimSampler = new Runnable() {
+        @Override
+        public void run() {
+            if (web == null || isHome() || immersive || fullscreenShowing || isFinishing()) {
+                return;
+            }
+            // web.draw() 会强制整棵视图树重绘，滑动过程中采样会让页面发涩
+            if (SystemClock.uptimeMillis() - lastJsScrollAt < 700) {
+                main.postDelayed(this, 800);
+                return;
+            }
+            sampleWebTopPixel(web);
+            main.postDelayed(this, 1500);
+        }
+    };
     private WebChromeClient.CustomViewCallback customViewCallback;
     private ValueCallback<Uri[]> fileCallback;
     private ActivityResultLauncher<String[]> filePicker;
@@ -202,6 +235,7 @@ public class BrowserActivity extends BaseActivity {
             {"sogou", "搜狗", "https://www.sogou.com/web?query="},
             {"so360", "360 搜索", "https://www.so.com/s?q="},
             {"shenma", "神马", "https://m.sm.cn/s?q="},
+            {"quark", "夸克", "https://quark.sm.cn/s?q="},
             {"duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q="},
             {"yandex", "Yandex", "https://yandex.com/search/?text="}
     };
@@ -305,23 +339,33 @@ public class BrowserActivity extends BaseActivity {
         View outer = findViewById(android.R.id.content);
         final View inner = findViewById(R.id.lbContent);
         final View scrim = findViewById(R.id.lbStatusScrim);
+        final View bar = findViewById(R.id.lbTopBar);
         ViewCompat.setOnApplyWindowInsetsListener(outer, (v, insets) -> {
             Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars()
                     | WindowInsetsCompat.Type.displayCutout());
             Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
             v.setPadding(bars.left, 0, bars.right, Math.max(bars.bottom, ime.bottom));
             if (inner != null) {
-                inner.setPadding(0, bars.top, 0, 0);
+                // 真正沉浸式：内容连状态栏区域一起铺，不再用顶部 padding 让出一条色块
+                inner.setPadding(0, 0, 0, 0);
             }
             statusBarInset = bars.top;
-            if (scrim != null) {
-                ViewGroup.LayoutParams lp = scrim.getLayoutParams();
-                if (lp.height != bars.top) {
-                    lp.height = bars.top;
-                    scrim.setLayoutParams(lp);
+            if (bar != null) {
+                ViewGroup.LayoutParams bp = bar.getLayoutParams();
+                if (bp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) bp;
+                    int top = bars.top + BrowserUi.dp(this, 6);
+                    if (mlp.topMargin != top) {
+                        mlp.topMargin = top;
+                        bar.setLayoutParams(mlp);
+                    }
                 }
             }
-            v.post(this::updateStatusScrim);
+            if (scrim != null) {
+                // 高度交给 updateStatusScrim 按网页顶端算，这里只保证不残留旧高度
+                v.post(this::updateStatusScrim);
+            }
+            v.post(this::applyBarSettings);
             return insets;
         });
     }
@@ -339,6 +383,21 @@ public class BrowserActivity extends BaseActivity {
         backSnapshot = findViewById(R.id.lbSnapshot);
         address = findViewById(R.id.lbAddress);
         webRadiusPx = 0;
+        View addrRefresh = findViewById(R.id.lbAddrRefresh);
+        if (addrRefresh != null) {
+            addrRefresh.setOnClickListener(v -> {
+                address.clearFocus();
+                hideKeyboard();
+                runDockAction("refresh");
+            });
+        }
+        View addrSearch = findViewById(R.id.lbAddrSearch);
+        if (addrSearch != null) {
+            addrSearch.setOnClickListener(v -> {
+                hideKeyboard();
+                showSearchEnginePanel();
+            });
+        }
         handle.setOnClickListener(v -> {
             store.setHideTop(false);
             store.setHideBottom(false);
@@ -377,17 +436,6 @@ public class BrowserActivity extends BaseActivity {
                 }
             }
         });
-        // 长按地址栏直接复制当前网页链接（无论显示网址还是网页名称）
-        address.setOnLongClickListener(v -> {
-            hideKeyboard();
-            if (isHome() || currentUrl == null || currentUrl.isEmpty()) {
-                toast("请先打开网页");
-                return true;
-            }
-            copyLink(currentUrl);
-            return true;
-        });
-
         videoBadge.setOnClickListener(v -> showMedia());
         // 地址栏宽度确定后按真实宽度重新截断网址
         address.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
@@ -400,7 +448,7 @@ public class BrowserActivity extends BaseActivity {
         dock.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateTopBarWidth());
     }
 
-    /** 顶栏宽度 = 底栏宽度 + 顶栏胶囊数，超出屏幕时自动收窄。 */
+    /** 顶栏宽度：每侧 1 个按钮时与底栏同宽，按钮更多时再按数量加宽。 */
     private void updateTopBarWidth() {
         if (!(topBar instanceof ViewGroup) || dock == null) {
             return;
@@ -410,7 +458,7 @@ public class BrowserActivity extends BaseActivity {
             return;
         }
         int avail = getResources().getDisplayMetrics().widthPixels - BrowserUi.dp(this, 20);
-        int extra = store.topPerSide() * BrowserUi.dp(this, 42) * 2;
+        int extra = Math.max(0, store.topPerSide() - 1) * BrowserUi.dp(this, 42) * 2;
         int w = Math.min(dockW + extra, avail);
         ViewGroup bar = (ViewGroup) topBar;
         if (bar.getChildCount() == 0) {
@@ -615,13 +663,18 @@ public class BrowserActivity extends BaseActivity {
                 }
             }
         }
+        // 底栏按钮数量/尺寸变了，主页搜索框与书签宽度跟着重新对齐
+        if (isHome()) {
+            applyHomeWidth();
+        }
     }
 
     private void applySlotIcon(ImageButton b, String action) {
         b.setImageResource(dockIcon(action));
-        // 无痕模式开启时，无痕按钮高亮显示当前状态
+        // 无痕模式 / 标记模式开启时，对应按钮高亮显示当前状态
         boolean activeIncognito = incognito && "incognito".equals(action);
-        b.setImageTintList(ColorStateList.valueOf(activeIncognito
+        boolean activeMark = markMode && "mark".equals(action);
+        b.setImageTintList(ColorStateList.valueOf(activeIncognito || activeMark
                 ? BrowserUi.blue(this) : BrowserUi.icon(this)));
     }
 
@@ -932,6 +985,9 @@ public class BrowserActivity extends BaseActivity {
         target.setOnTouchListener(new View.OnTouchListener() {
             float downX;
             float downY;
+            float lastX;
+            float lastY;
+            float verticalAccum;
             boolean tracking;
             boolean fromLeft;
             boolean fromRight;
@@ -943,13 +999,36 @@ public class BrowserActivity extends BaseActivity {
                     case MotionEvent.ACTION_DOWN:
                         downX = e.getX();
                         downY = e.getY();
+                        lastX = downX;
+                        lastY = downY;
+                        verticalAccum = 0;
+                        lastTouchAt = SystemClock.uptimeMillis();
                         fired = false;
                         tracking = true;
                         fromLeft = downX <= edge;
                         fromRight = downX >= v.getWidth() - edge;
                         return false;
                     case MotionEvent.ACTION_MOVE:
-                        if (!tracking || fired) {
+                        if (!tracking) {
+                            return false;
+                        }
+                        float stepX = e.getX() - lastX;
+                        float stepY = e.getY() - lastY;
+                        lastX = e.getX();
+                        lastY = e.getY();
+                        lastTouchAt = SystemClock.uptimeMillis();
+                        // 纵向手势兜底：页面脚本没上报滚动时，也能按手指位移收放胶囊
+                        if (!fired && Math.abs(stepY) > Math.abs(stepX) * 1.2f
+                                && Math.abs(stepY) >= 0.5f) {
+                            verticalAccum += stepY;
+                            if (Math.abs(verticalAccum) >= 80) {
+                                autoHideByFinger(verticalAccum);
+                                verticalAccum = 0;
+                            }
+                        } else if (!fired && Math.abs(stepX) > Math.abs(stepY)) {
+                            verticalAccum = 0;
+                        }
+                        if (fired) {
                             return false;
                         }
                         float dx = e.getX() - downX;
@@ -1473,6 +1552,8 @@ public class BrowserActivity extends BaseActivity {
                 autoHidden = false;
             }
             lastPageScroll = 0;
+            pendingScrollDy = 0;
+            stopScrimSampler();
             applyBarSettings();
             // 加载一开始就铺好状态栏底色，避免先露出液态背景再跳色
             if (isHome()) {
@@ -1522,6 +1603,7 @@ public class BrowserActivity extends BaseActivity {
             view.evaluateJavascript(WebJs.FIX_VIEWPORT, null);
             // 页面稳定后再取顶部真实像素校准一次，渐变背景也能无缝
             view.postDelayed(() -> sampleWebTopPixel(view), 260);
+            startScrimSampler();
             if (!isHome() && !incognito) {
                 store.addHistory(currentUrl, currentTitle);
                 scheduleAutoUpload();
@@ -1750,6 +1832,7 @@ public class BrowserActivity extends BaseActivity {
         address.setText(text);
         // 停在开头，避免单行输入框自动滚动到尾部
         address.setSelection(0);
+        address.scrollTo(0, 0);
     }
 
     /** 从网址开头显示（保留 http 等协议头），按输入框实际宽度截断尾部并加省略号。 */
@@ -1857,11 +1940,25 @@ public class BrowserActivity extends BaseActivity {
         WindowInsetsControllerCompat controller =
                 WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
         if (on) {
+            stopScrimSampler();
             controller.hide(WindowInsetsCompat.Type.systemBars());
             controller.setSystemBarsBehavior(
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars());
+            // 回到非全屏：状态栏色块与图标明暗按当前页面重新校准
+            if (isHome()) {
+                resetStatusBar();
+                if (statusScrim != null) {
+                    statusScrim.setBackgroundColor(Color.TRANSPARENT);
+                }
+            } else if (lastScrimColor != 0) {
+                applyScrimColor(lastScrimColor);
+            }
+            if (webWrap != null) {
+                webWrap.post(this::updateStatusScrim);
+            }
+            startScrimSampler();
         }
     }
 
@@ -1902,7 +1999,7 @@ public class BrowserActivity extends BaseActivity {
         int bottom = 0;
         if (!floating) {
             if (!topHiddenNow()) {
-                top += BrowserUi.dp(this, 6) + measuredTopBarHeight();
+                top += statusBarInset + BrowserUi.dp(this, 6) + measuredTopBarHeight();
             }
             if (!bottomHiddenNow()) {
                 bottom += measuredDockHeight() + BrowserUi.dp(this, 8);
@@ -1910,6 +2007,10 @@ public class BrowserActivity extends BaseActivity {
             if (bothHidden) {
                 top = 0;
             }
+        }
+        // 非全屏时状态栏区域只留给背景（液态渐变 / 页面底色），网页不从状态栏下面穿过去
+        if (!immersive && top < statusBarInset) {
+            top = statusBarInset;
         }
         if (lp.leftMargin != 0 || lp.rightMargin != 0
                 || lp.topMargin != top || lp.bottomMargin != bottom) {
@@ -1924,15 +2025,12 @@ public class BrowserActivity extends BaseActivity {
         webWrap.post(this::updateStatusScrim);
     }
 
-    /** 状态栏色块一直铺到网页顶端，避免状态栏与网页之间露出液态背景。 */
+    /** 状态栏色块一直铺到网页顶端；全屏时系统栏隐藏，色块高度归零让页面真正铺满。 */
     private void updateStatusScrim() {
         if (statusScrim == null || webWrap == null) {
             return;
         }
-        int height = webWrap.getTop();
-        if (height <= 0) {
-            height = statusBarInset;
-        }
+        int height = immersive ? 0 : Math.max(webWrap.getTop(), statusBarInset);
         ViewGroup.LayoutParams lp = statusScrim.getLayoutParams();
         if (lp.height != height) {
             lp.height = height;
@@ -2003,8 +2101,8 @@ public class BrowserActivity extends BaseActivity {
     }
 
     /** 网页滚动回调：记录滚动位置，悬浮模式下自动收放胶囊。 */
-    private void onPageScroll(float y) {
-        if (!currentUrl.isEmpty() && !isHome()) {
+    private void onPageScroll(float y, float reportedDelta) {
+        if (!currentUrl.isEmpty() && !isHome() && y > 0) {
             if (scrollPositions.size() > 300) {
                 scrollPositions.clear();
             }
@@ -2015,17 +2113,57 @@ public class BrowserActivity extends BaseActivity {
             lastPageScroll = y;
             return;
         }
-        float dy = y - lastPageScroll;
+        float dy = reportedDelta != 0 ? reportedDelta : y - lastPageScroll;
         lastPageScroll = y;
         long now = SystemClock.uptimeMillis();
-        if (now - lastBarToggle < 320) {
+        boolean byFinger = now - lastTouchAt < 500;
+        if (Math.abs(dy) >= 0.5f) {
+            lastJsScrollAt = now;
+            if (!byFinger) {
+                // 页面加载、锚点跳转、自动播放这类程序化滚动不参与收放
+                pendingScrollDy = 0;
+            } else {
+                // 方向反转时从当前步进重新累计，避免上一段位移抵消这次滑动
+                if (pendingScrollDy * dy < 0) {
+                    pendingScrollDy = 0;
+                }
+                pendingScrollDy += dy;
+            }
+        }
+        if (!byFinger || now - lastBarToggle < 320) {
             return;
         }
-        if (dy > 16 && y > 48 && !autoHidden) {
+        // H5 常把正文放在内部容器里滚，此时 window 位置恒为 0，不能再用 y 作为门槛
+        if (pendingScrollDy >= 48 && !autoHidden) {
+            autoHidden = true;
+            lastBarToggle = now;
+            pendingScrollDy = 0;
+            updateBarVisibility(true);
+        } else if (pendingScrollDy <= -48 && autoHidden) {
+            autoHidden = false;
+            lastBarToggle = now;
+            pendingScrollDy = 0;
+            updateBarVisibility(true);
+        }
+    }
+
+    /** 手势兜底：JS 没上报滚动（如 transform 滚动或脚本失效）时，按手指位移收放胶囊。 */
+    private void autoHideByFinger(float fingerDelta) {
+        if (store == null || !store.autoHide() || !store.floatBars()
+                || isHome() || restoringScroll) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastJsScrollAt < 250 || now - lastBarToggle < 320) {
+            return;
+        }
+        // 手指向上滑内容向下走，对应正向滚动位移
+        float dy = -fingerDelta;
+        if (dy >= 48 && !autoHidden) {
             autoHidden = true;
             lastBarToggle = now;
             updateBarVisibility(true);
-        } else if (dy < -16 && autoHidden) {
+        } else if (dy <= -48 && autoHidden) {
             autoHidden = false;
             lastBarToggle = now;
             updateBarVisibility(true);
@@ -2060,15 +2198,16 @@ public class BrowserActivity extends BaseActivity {
         });
     }
 
-    /** 统一铺设状态栏色块并按底色明暗反色图标。 */
+    /** 统一铺设状态栏色块并按底色明暗反色图标；全屏时只反色，不铺块。 */
     private void applyScrimColor(int color) {
         if (color == 0) {
             return;
         }
         lastScrimColor = color;
-        if (statusScrim != null) {
+        if (!immersive && statusScrim != null) {
             statusScrim.setBackgroundColor(color);
         }
+        updateStatusScrim();
         int r = Color.red(color);
         int g = Color.green(color);
         int b = Color.blue(color);
@@ -2113,11 +2252,33 @@ public class BrowserActivity extends BaseActivity {
             int color = bmp.getPixel(0, 0);
             bmp.recycle();
             if (Color.alpha(color) >= 200) {
-                applyScrimColor(color | 0xFF000000);
+                int solid = color | 0xFF000000;
+                // 颜色几乎没变就不重复刷，避免状态栏图标来回跳
+                if (lastScrimColor != 0) {
+                    int diff = Math.abs(Color.red(solid) - Color.red(lastScrimColor))
+                            + Math.abs(Color.green(solid) - Color.green(lastScrimColor))
+                            + Math.abs(Color.blue(solid) - Color.blue(lastScrimColor));
+                    if (diff < 18) {
+                        return;
+                    }
+                }
+                applyScrimColor(solid);
             }
         } catch (Throwable ignored) {
             // 取不到就沿用 JS 采样的颜色
         }
+    }
+
+    private void startScrimSampler() {
+        main.removeCallbacks(scrimSampler);
+        if (web == null || isHome() || immersive) {
+            return;
+        }
+        main.postDelayed(scrimSampler, 600);
+    }
+
+    private void stopScrimSampler() {
+        main.removeCallbacks(scrimSampler);
     }
 
     /** 解析 JS 返回的 rgb()/#hex 颜色，失败返回 0 表示沿用默认。 */
@@ -2326,7 +2487,25 @@ public class BrowserActivity extends BaseActivity {
         markMode = !markMode;
         web.evaluateJavascript(WebJs.BASE, null);
         web.evaluateJavascript(markMode ? WebJs.MARK_ON : WebJs.MARK_OFF, null);
+        applyBarSettings();
         toast(markMode ? "标记模式已开启：点选要隐藏的元素" : "已退出标记模式");
+    }
+
+    /** JS 带上元素位置：记下缩略图区域再弹确认框。 */
+    private void onMarkBox(final String selector, final String tag, final String text,
+                           final float left, final float top,
+                           final float width, final float height) {
+        final String host = hostOf(currentUrl);
+        if (web != null) {
+            // 先去掉红色高亮，缩略图里不要带标记框
+            web.evaluateJavascript("(function(){try{var e=document.querySelector('.__lbHl');"
+                    + "if(e&&e.classList){e.classList.remove('__lbHl');}}catch(e){}})();", null);
+        }
+        final float[] rect = {left, top, width, height};
+        main.postDelayed(() -> {
+            captureAdThumb(host, selector, rect);
+            confirmHide(selector, tag, text);
+        }, 140);
     }
 
     private void confirmHide(String selector, String tag, String text) {
@@ -2345,10 +2524,12 @@ public class BrowserActivity extends BaseActivity {
         p.addAction("隐藏", BrowserUi.danger(this), v -> {
             AdBlocker.addRule(this, host, selector);
             applyAdCss();
-            markMode = false;
-            web.evaluateJavascript(WebJs.MARK_OFF, null);
+            // 标记模式保持开启，可以连续点选多个元素；再点一次盾牌才退出
+            markMode = true;
+            web.evaluateJavascript(WebJs.MARK_ON, null);
+            applyBarSettings();
             p.dismiss();
-            toast("已隐藏，本域名下次自动生效");
+            toast("已隐藏，可继续点选；再点盾牌退出标记");
         });
         p.show();
     }
@@ -2382,6 +2563,13 @@ public class BrowserActivity extends BaseActivity {
                         toast("标记模式已开启，点击要隐藏的元素");
                     }
                 }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowAction(this, "标记的广告",
+                "查看 / 删除所有站点已标记的广告元素",
+                AdBlocker.totalRuleCount(this) + " 条", BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    showAdRulesManager();
+                }));
         if (!host.isEmpty()) {
             p.body.addView(BrowserUi.divider(this));
             p.body.addView(BrowserUi.rowAction(this, "本站隐藏规则",
@@ -2406,22 +2594,425 @@ public class BrowserActivity extends BaseActivity {
     }
 
     private void showRulesPanel(String host) {
-        List<String> rules = AdBlocker.rulesFor(this, host);
-        BrowserUi.Panel p = BrowserUi.listPanel(this, "本站隐藏规则");
+        showRulesPanel(host, false);
+    }
+
+    /** fromManager=true 时「返回」回到全部标记列表。 */
+    private void showRulesPanel(final String host, final boolean fromManager) {
+        final List<String> rules = AdBlocker.rulesFor(this, host);
+        // 规则可能已被删掉，勾选状态跟着收敛
+        adCheckedRules.retainAll(rules);
+        BrowserUi.Panel p = BrowserUi.listPanel(this, fromManager ? "标记的广告" : "本站隐藏规则");
         if (rules.isEmpty()) {
+            adCheckedRules.clear();
             p.body.addView(BrowserUi.row(this, "暂无规则", "点按盾牌后可标记页面元素", null));
-        }
-        for (final String rule : rules) {
-            p.body.addView(BrowserUi.rowAction(this, rule, "", "删除", BrowserUi.danger(this), v -> {
-                AdBlocker.removeRule(this, host, rule);
-                applyAdCss();
-                p.dismiss();
-                showRulesPanel(host);
-            }));
+        } else {
+            p.body.addView(BrowserUi.sectionLabel(this,
+                    "共 " + rules.size() + " 条 · 已选 " + adCheckedRules.size() + " 条"));
+            final boolean allChecked = adCheckedRules.size() == rules.size();
+            p.body.addView(BrowserUi.rowAction(this, allChecked ? "取消全选" : "全选规则",
+                    "勾选后可以一次删掉多条", allChecked ? "已全选" : "全选",
+                    BrowserUi.blue(this), v -> {
+                        if (allChecked) {
+                            adCheckedRules.clear();
+                        } else {
+                            adCheckedRules.addAll(rules);
+                        }
+                        p.dismiss();
+                        showRulesPanel(host, fromManager);
+                    }));
             p.body.addView(BrowserUi.divider(this));
+            for (final String rule : rules) {
+                p.body.addView(adRuleRow(host, rule, fromManager, p));
+                p.body.addView(BrowserUi.divider(this));
+            }
+            if (!adCheckedRules.isEmpty()) {
+                p.body.addView(BrowserUi.rowAction(this, "删除已选规则",
+                        "只删掉勾选的这几条", "删除 " + adCheckedRules.size() + " 条",
+                        BrowserUi.danger(this), v -> {
+                            int removed = 0;
+                            for (String rule : new ArrayList<>(adCheckedRules)) {
+                                adThumbFile(host, rule).delete();
+                                AdBlocker.removeRule(this, host, rule);
+                                removed++;
+                            }
+                            adCheckedRules.clear();
+                            applyAdCss();
+                            p.dismiss();
+                            showRulesPanel(host, fromManager);
+                            toast("已删除 " + removed + " 条规则");
+                        }));
+            }
+            p.body.addView(BrowserUi.sectionLabel(this,
+                    "删除后重新打开网页，被隐藏的元素就会恢复"));
         }
+        if (fromManager) {
+            p.addAction("返回列表", BrowserUi.secondary(this), v -> {
+                p.dismiss();
+                adCheckedRules.clear();
+                showAdRulesManager();
+            });
+        }
+        p.addAction("关闭", BrowserUi.secondary(this), v -> {
+            p.dismiss();
+            adCheckedRules.clear();
+        });
+        p.show();
+    }
+
+    /** 设置页入口：查看 / 删除所有站点已标记的广告元素。 */
+    private void showAdRulesManager() {
+        adCheckedRules.clear();
+        final JSONObject all = AdBlocker.exportRules(this);
+        final int total = AdBlocker.totalRuleCount(this);
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "标记的广告");
+        if (total == 0) {
+            adCheckedHosts.clear();
+            p.body.addView(BrowserUi.row(this, "还没有标记",
+                    "打开网页后点底栏盾牌，再点要隐藏的广告块", null));
+        } else {
+            List<String> hosts = new ArrayList<>();
+            Iterator<String> it = all.keys();
+            while (it.hasNext()) {
+                String host = it.next();
+                JSONArray arr = all.optJSONArray(host);
+                if (arr != null && arr.length() > 0) {
+                    hosts.add(host);
+                }
+            }
+            Collections.sort(hosts);
+            // 站点可能已被删掉，勾选状态跟着收敛
+            adCheckedHosts.retainAll(hosts);
+
+            p.body.addView(BrowserUi.sectionLabel(this,
+                    "共 " + total + " 条 · 已选 " + adCheckedHosts.size() + " 个站点"));
+            final boolean allChecked = !hosts.isEmpty() && adCheckedHosts.size() == hosts.size();
+            p.body.addView(BrowserUi.rowAction(this, allChecked ? "取消全选" : "全选站点",
+                    "勾选后可以一次删掉多个站点的规则",
+                    allChecked ? "已全选" : "全选",
+                    BrowserUi.blue(this), v -> {
+                        if (allChecked) {
+                            adCheckedHosts.clear();
+                        } else {
+                            adCheckedHosts.addAll(hosts);
+                        }
+                        p.dismiss();
+                        showAdRulesManager();
+                    }));
+            p.body.addView(BrowserUi.divider(this));
+
+            for (final String host : hosts) {
+                JSONArray arr = all.optJSONArray(host);
+                int n = arr == null ? 0 : arr.length();
+                p.body.addView(adHostRow(host, n, p));
+                p.body.addView(BrowserUi.divider(this));
+            }
+            if (!adCheckedHosts.isEmpty()) {
+                p.body.addView(BrowserUi.rowAction(this, "删除已选站点",
+                        "连同站点下的全部隐藏规则一起删除",
+                        "删除 " + adCheckedHosts.size() + " 个", BrowserUi.danger(this), v -> {
+                            int removed = 0;
+                            for (String host : new ArrayList<>(adCheckedHosts)) {
+                                removed += AdBlocker.rulesFor(this, host).size();
+                                deleteAdThumbs(host);
+                                AdBlocker.clearHost(this, host);
+                            }
+                            adCheckedHosts.clear();
+                            applyAdCss();
+                            p.dismiss();
+                            toast("已删除 " + removed + " 条规则");
+                        }));
+            }
+            p.body.addView(BrowserUi.rowAction(this, "清空全部标记",
+                    "删除所有站点的隐藏规则", "清空", BrowserUi.danger(this), v -> {
+                        AdBlocker.clearAll(this);
+                        clearAdThumbs();
+                        adCheckedHosts.clear();
+                        applyAdCss();
+                        p.dismiss();
+                        toast("已清空全部标记");
+                    }));
+        }
+        p.body.addView(BrowserUi.sectionLabel(this,
+                "共 " + total + " 条，会随 WebDAV 备份一起同步"));
         p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
         p.show();
+    }
+
+    /** 管理页的站点行：左边勾选框，点整行多选；右侧「查看」进规则列表。 */
+    private View adHostRow(final String host, int count, final BrowserUi.Panel p) {
+        final boolean checked = adCheckedHosts.contains(host);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = BrowserUi.dp(this, 12);
+        row.setPadding(pad, BrowserUi.dp(this, 10), pad, BrowserUi.dp(this, 10));
+
+        int size = BrowserUi.dp(this, 22);
+        TextView box = new TextView(this);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(size, size);
+        blp.rightMargin = BrowserUi.dp(this, 10);
+        box.setLayoutParams(blp);
+        box.setGravity(Gravity.CENTER);
+        box.setTextSize(13);
+        box.setTextColor(Color.WHITE);
+        box.setText(checked ? "✓" : "");
+        GradientDrawable bd = new GradientDrawable();
+        bd.setShape(GradientDrawable.OVAL);
+        bd.setColor(checked ? BrowserUi.blue(this) : 0x00000000);
+        bd.setStroke(BrowserUi.dp(this, 1.5f),
+                checked ? BrowserUi.blue(this) : 0x66000000);
+        box.setBackground(bd);
+        row.addView(box);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(BrowserUi.text(this, host, 14.5f, BrowserUi.primary(this), false));
+        TextView sub = BrowserUi.text(this, count + " 条隐藏规则", 11, BrowserUi.secondary(this), false);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = BrowserUi.dp(this, 3);
+        texts.addView(sub, slp);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        row.addView(texts, tlp);
+
+        TextView view = BrowserUi.text(this, "查看", 13, BrowserUi.blue(this), true);
+        view.setPadding(BrowserUi.dp(this, 12), BrowserUi.dp(this, 6),
+                BrowserUi.dp(this, 2), BrowserUi.dp(this, 6));
+        view.setOnClickListener(v -> {
+            p.dismiss();
+            showRulesPanel(host, true);
+        });
+        row.addView(view);
+
+        row.setOnClickListener(v -> {
+            if (checked) {
+                adCheckedHosts.remove(host);
+            } else {
+                adCheckedHosts.add(host);
+            }
+            p.dismiss();
+            showAdRulesManager();
+        });
+        return row;
+    }
+
+    /** 规则行：左边勾选框，中间缩略图（点开放大）与规则文本，右边删除。 */
+    private View adRuleRow(final String host, final String rule, final boolean fromManager,
+                           final BrowserUi.Panel p) {
+        final boolean checked = adCheckedRules.contains(rule);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = BrowserUi.dp(this, 12);
+        row.setPadding(pad, BrowserUi.dp(this, 8), pad, BrowserUi.dp(this, 8));
+
+        int boxSize = BrowserUi.dp(this, 22);
+        TextView box = new TextView(this);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(boxSize, boxSize);
+        blp.rightMargin = BrowserUi.dp(this, 10);
+        box.setLayoutParams(blp);
+        box.setGravity(Gravity.CENTER);
+        box.setTextSize(13);
+        box.setTextColor(Color.WHITE);
+        box.setText(checked ? "✓" : "");
+        GradientDrawable bd = new GradientDrawable();
+        bd.setShape(GradientDrawable.OVAL);
+        bd.setColor(checked ? BrowserUi.blue(this) : 0x00000000);
+        bd.setStroke(BrowserUi.dp(this, 1.5f),
+                checked ? BrowserUi.blue(this) : 0x66000000);
+        box.setBackground(bd);
+        row.addView(box);
+
+        final File file = adThumbFile(host, rule);
+        ImageView thumb = new ImageView(this);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                BrowserUi.dp(this, 74), BrowserUi.dp(this, 50));
+        tlp.rightMargin = BrowserUi.dp(this, 11);
+        thumb.setLayoutParams(tlp);
+        thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x14000000);
+        bg.setCornerRadius(BrowserUi.dp(this, 9));
+        thumb.setBackground(bg);
+        thumb.setClipToOutline(true);
+        if (file.exists()) {
+            Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath());
+            if (bmp != null) {
+                thumb.setImageBitmap(bmp);
+            }
+        }
+        thumb.setOnClickListener(v -> showAdThumbPreview(file));
+        row.addView(thumb);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView title = BrowserUi.text(this, rule, 12.5f, BrowserUi.primary(this), false);
+        title.setMaxLines(3);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        texts.addView(title);
+        TextView sub = BrowserUi.text(this,
+                host + (file.exists() ? " · 点左侧缩略图可放大" : " · 无缩略图"),
+                10.5f, BrowserUi.secondary(this), false);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = BrowserUi.dp(this, 3);
+        texts.addView(sub, slp);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        row.addView(texts, llp);
+
+        TextView del = BrowserUi.text(this, "删除", 13, BrowserUi.danger(this), true);
+        del.setPadding(BrowserUi.dp(this, 10), BrowserUi.dp(this, 6),
+                BrowserUi.dp(this, 2), BrowserUi.dp(this, 6));
+        del.setOnClickListener(v -> {
+            adCheckedRules.remove(rule);
+            AdBlocker.removeRule(this, host, rule);
+            file.delete();
+            applyAdCss();
+            p.dismiss();
+            showRulesPanel(host, fromManager);
+        });
+        row.addView(del);
+
+        row.setOnClickListener(v -> {
+            if (checked) {
+                adCheckedRules.remove(rule);
+            } else {
+                adCheckedRules.add(rule);
+            }
+            p.dismiss();
+            showRulesPanel(host, fromManager);
+        });
+        return row;
+    }
+
+    /** 截网页里这块元素的画面，存成缩略图，供设置页预览。 */
+    private void captureAdThumb(String host, String selector, float[] rect) {
+        if (web == null || host == null || host.isEmpty()
+                || selector == null || selector.isEmpty() || rect == null) {
+            return;
+        }
+        float scale = web.getScale();
+        if (scale <= 0) {
+            scale = getResources().getDisplayMetrics().density;
+        }
+        int x = Math.round(rect[0] * scale);
+        int y = Math.round(rect[1] * scale);
+        int w = Math.round(rect[2] * scale);
+        int h = Math.round(rect[3] * scale);
+        int vw = web.getWidth();
+        int vh = web.getHeight();
+        int left = Math.max(0, x);
+        int top = Math.max(0, y);
+        int right = Math.min(vw, x + w);
+        int bottom = Math.min(vh, y + h);
+        if (right - left < 8 || bottom - top < 8) {
+            return;
+        }
+        try {
+            int bw = right - left;
+            int bh = bottom - top;
+            // 直接按缩略图尺寸绘制，元素很大时也不会占几十 MB 内存
+            float factor = Math.min(1f, 720f / bw);
+            if (bh * factor > 1100f) {
+                factor = 1100f / bh;
+            }
+            int outW = Math.max(1, Math.round(bw * factor));
+            int outH = Math.max(1, Math.round(bh * factor));
+            Bitmap out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(out);
+            canvas.scale(factor, factor);
+            canvas.translate(-left, -top);
+            web.draw(canvas);
+            File dir = adThumbDir();
+            if (dir.exists() || dir.mkdirs()) {
+                FileOutputStream fos = new FileOutputStream(adThumbFile(host, selector));
+                out.compress(Bitmap.CompressFormat.PNG, 92, fos);
+                fos.close();
+            }
+            out.recycle();
+        } catch (Throwable ignored) {
+            // 截不到图不影响隐藏规则本身
+        }
+    }
+
+    private File adThumbDir() {
+        return new File(getFilesDir(), "ad_thumbs");
+    }
+
+    private File adThumbFile(String host, String selector) {
+        return new File(adThumbDir(), adThumbKey(host, selector) + ".png");
+    }
+
+    private static String adThumbKey(String host, String selector) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            byte[] d = md.digest((host + "\n" + selector).getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString((host + "\n" + selector).hashCode());
+        }
+    }
+
+    private void clearAdThumbs() {
+        File[] files = adThumbDir().listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File f : files) {
+            f.delete();
+        }
+    }
+
+    private void deleteAdThumbs(String host) {
+        for (String rule : AdBlocker.rulesFor(this, host)) {
+            adThumbFile(host, rule).delete();
+        }
+    }
+
+    /** 点缩略图：全屏黑底放大，点任意处关闭。 */
+    private void showAdThumbPreview(File file) {
+        if (file == null || !file.exists()) {
+            toast("这条规则没有缩略图");
+            return;
+        }
+        final Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath());
+        if (bmp == null) {
+            toast("缩略图读取失败");
+            return;
+        }
+        final Dialog d = new Dialog(this, android.R.style.Theme_Translucent_NoTitleBar);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xE6000000);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageBitmap(bmp);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        int edge = BrowserUi.dp(this, 14);
+        lp.setMargins(edge, BrowserUi.dp(this, 72), edge, BrowserUi.dp(this, 72));
+        root.addView(iv, lp);
+        TextView tip = BrowserUi.text(this, "点按任意处关闭", 13, 0xFFB9BDC4, false);
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        tlp.bottomMargin = BrowserUi.dp(this, 34);
+        root.addView(tip, tlp);
+        root.setOnClickListener(v -> d.dismiss());
+        d.setContentView(root);
+        Window win = d.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        d.setOnDismissListener(x -> bmp.recycle());
+        d.show();
     }
 
     // ---------------- 书签 / 历史 / 菜单 ----------------
@@ -2877,8 +3468,53 @@ public class BrowserActivity extends BaseActivity {
                     + JSONObject.quote(cfg.toString()) + ")", null);
             // 有壁纸时状态栏取壁纸顶部颜色，和网页画面无缝衔接
             updateHomeStatus(wallpaper.isEmpty());
+            // 搜索框与书签网格宽度对齐底部胶囊
+            applyHomeWidth();
         } catch (Exception ignored) {
         }
+    }
+
+    /** 主页搜索框与主页书签宽度对齐底部胶囊（与 updateDockLayout 的算法一致）。 */
+    private void applyHomeWidth() {
+        if (web == null || store == null || !isHome()) {
+            return;
+        }
+        int count = store.dockCount();
+        if (count <= 0) {
+            return;
+        }
+        int avail = getResources().getDisplayMetrics().widthPixels - BrowserUi.dp(this, 30);
+        int size = Math.min(BrowserUi.dp(this, 50),
+                Math.max(BrowserUi.dp(this, 36), avail / count));
+        // 改按钮数量的当下 dockHost 还没重新布局，getWidth() 仍是旧值，
+        // 所以先按同一算法估算并立即生效，等布局真正变化后再用实测宽度校准
+        pushHomeWidth(size * count + BrowserUi.dp(this, 10));
+        final View host = dockHost;
+        if (host != null) {
+            host.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override
+                public void onLayoutChange(View v, int l, int t, int r, int b,
+                                           int ol, int ot, int or, int ob) {
+                    v.removeOnLayoutChangeListener(this);
+                    if (web != null && store != null && isHome() && v.getWidth() > 0) {
+                        pushHomeWidth(v.getWidth());
+                    }
+                }
+            });
+        }
+    }
+
+    private void pushHomeWidth(int widthPx) {
+        if (web == null || widthPx <= 0) {
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        if (density <= 0) {
+            density = 1f;
+        }
+        int css = Math.round(widthPx / density);
+        web.evaluateJavascript("window.__lbSetHomeWidth && window.__lbSetHomeWidth("
+                + css + ");", null);
     }
 
     private void updateHomeStatus(boolean noWallpaper) {
@@ -3074,9 +3710,19 @@ public class BrowserActivity extends BaseActivity {
         p.show();
     }
 
+    /** 菜单分组小标题。 */
+    private void menuSection(BrowserUi.Panel p, String title) {
+        TextView t = BrowserUi.text(this, title, 11.5f, BrowserUi.secondary(this), true);
+        int l = BrowserUi.dp(this, 12);
+        t.setPadding(l, BrowserUi.dp(this, 13), l, BrowserUi.dp(this, 1));
+        p.body.addView(t);
+    }
+
     private void showMenu() {
         BrowserUi.Panel p = BrowserUi.listPanel(this, "菜单");
-        // 下载管理 / 下载方式置于顶部
+
+        // ---- 下载 ----
+        menuSection(p, "下载");
         p.body.addView(BrowserUi.row(this, "下载管理", downloadManagerHint(), v -> {
             p.dismiss();
             openDownloadManager();
@@ -3085,6 +3731,9 @@ public class BrowserActivity extends BaseActivity {
             p.dismiss();
             showDownloadModePanel();
         }));
+
+        // ---- 浏览 ----
+        menuSection(p, "浏览");
         p.body.addView(BrowserUi.rowAction(this, "地址栏显示",
                 "网址显示链接开头，网页名称显示标题（如“百度”）",
                 BrowserStore.ADDRESS_TITLE.equals(store.addressMode()) ? "网页名称" : "网址",
@@ -3104,55 +3753,28 @@ public class BrowserActivity extends BaseActivity {
                     p.dismiss();
                     showSearchEnginePanel();
                 }));
-        p.body.addView(BrowserUi.rowAction(this, "主页外观",
-                "更换主页壁纸与 Logo",
-                wallpaperFile().exists() || logoFile().exists() ? "已自定义" : "默认",
+        p.body.addView(BrowserUi.rowAction(this, "网页切换",
+                "手机 / 电脑 / Win Chrome", uaLabel(store.uaMode()),
                 BrowserUi.blue(this), v -> {
                     p.dismiss();
-                    showHomeAppearancePanel();
+                    cycleUa();
                 }));
-        p.body.addView(BrowserUi.divider(this));
-        final boolean bookmarked = store.isBookmarked(currentUrl);
-        p.body.addView(BrowserUi.row(this, bookmarked ? "取消收藏" : "收藏本页",
-                isHome() ? "首页不可收藏" : currentUrl, v -> {
-                    if (isHome()) {
-                        toast("请先打开网页");
-                        return;
-                    }
-                    if (bookmarked) {
-                        store.removeBookmark(currentUrl);
-                        toast("已取消收藏");
-                    } else {
-                        store.addBookmark(currentUrl, currentTitle);
-                        toast("已加入书签");
-                    }
-                    scheduleAutoUpload();
+        p.body.addView(BrowserUi.rowAction(this, "无痕模式",
+                "不记录历史，退出时清理缓存与 Cookie", incognito ? "已开启" : "已关闭",
+                incognito ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
+                    setIncognito(!incognito);
                     p.dismiss();
                 }));
-        p.body.addView(BrowserUi.divider(this));
-        p.body.addView(BrowserUi.row(this, "标签页", tabs.size() + " 个", v -> {
-            p.dismiss();
-            showTabsPanel();
-        }));
-        p.body.addView(BrowserUi.row(this, "设为主页",
-                isHome() ? "内置主页" : currentUrl, v -> {
-                    if (isHome()) {
-                        toast("内置主页已是默认主页");
+        p.body.addView(BrowserUi.row(this, "小窗播放",
+                fullscreenShowing ? "把当前全屏视频缩成小窗" : "让视频全屏后点右上角小窗",
+                v -> {
+                    p.dismiss();
+                    if (!fullscreenShowing) {
+                        toast("请先让视频全屏播放");
                         return;
                     }
-                    store.setHomeUrl(currentUrl);
-                    toast("已设为默认主页");
-                    p.dismiss();
+                    enterPipMode();
                 }));
-        String home = store.homeUrl();
-        if (!home.isEmpty()) {
-            p.body.addView(BrowserUi.rowAction(this, "默认主页", home, "恢复内置",
-                    BrowserUi.secondary(this), v -> {
-                        store.setHomeUrl("");
-                        toast("已恢复内置主页");
-                        p.dismiss();
-                    }));
-        }
         p.body.addView(BrowserUi.rowAction(this, "默认打开上次关闭的网页",
                 "关闭后再打开浏览器，自动回到上次浏览的页面",
                 store.restoreLast() ? "已开启" : "已关闭",
@@ -3172,26 +3794,75 @@ public class BrowserActivity extends BaseActivity {
                     toast(store.clipTip() ? "已开启复制提示" : "已关闭复制提示");
                     p.dismiss();
                 }));
-        p.body.addView(BrowserUi.divider(this));
+
+        // ---- 主页与外观 ----
+        menuSection(p, "主页与外观");
+        p.body.addView(BrowserUi.rowAction(this, "主页外观",
+                "更换主页壁纸与 Logo",
+                wallpaperFile().exists() || logoFile().exists() ? "已自定义" : "默认",
+                BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    showHomeAppearancePanel();
+                }));
+        p.body.addView(BrowserUi.row(this, "外观与胶囊",
+                "悬浮胶囊 / 滑动隐藏 / 前进后退 / 透明度", v -> {
+                    p.dismiss();
+                    showAppearancePanel();
+                }));
+        p.body.addView(BrowserUi.row(this, "设为主页",
+                isHome() ? "内置主页" : currentUrl, v -> {
+                    if (isHome()) {
+                        toast("内置主页已是默认主页");
+                        return;
+                    }
+                    store.setHomeUrl(currentUrl);
+                    toast("已设为默认主页");
+                    p.dismiss();
+                }));
+        String home = store.homeUrl();
+        if (!home.isEmpty()) {
+            p.body.addView(BrowserUi.rowAction(this, "默认主页", home, "恢复内置",
+                    BrowserUi.secondary(this), v -> {
+                        store.setHomeUrl("");
+                        toast("已恢复内置主页");
+                        p.dismiss();
+                    }));
+        }
+
+        // ---- 书签与历史 ----
+        menuSection(p, "书签与历史");
+        final boolean bookmarked = store.isBookmarked(currentUrl);
+        p.body.addView(BrowserUi.row(this, bookmarked ? "取消收藏" : "收藏本页",
+                isHome() ? "首页不可收藏" : currentUrl, v -> {
+                    if (isHome()) {
+                        toast("请先打开网页");
+                        return;
+                    }
+                    if (bookmarked) {
+                        store.removeBookmark(currentUrl);
+                        toast("已取消收藏");
+                    } else {
+                        store.addBookmark(currentUrl, currentTitle);
+                        toast("已加入书签");
+                    }
+                    scheduleAutoUpload();
+                    p.dismiss();
+                }));
         p.body.addView(BrowserUi.row(this, "书签", store.bookmarks().size() + " 条", v -> {
             p.dismiss();
             showBookmarks();
         }));
-        p.body.addView(BrowserUi.row(this, "扩展与油猴脚本",
-                store.enabledScriptCount() + " 个脚本启用中", v -> {
-                    p.dismiss();
-                    showScriptsPanel();
-                }));
-        p.body.addView(BrowserUi.row(this, "WebDAV 同步",
-                store.davUrl().isEmpty() ? "未配置" : store.davUrl(), v -> {
-                    p.dismiss();
-                    showWebDavPanel();
-                }));
         p.body.addView(BrowserUi.row(this, "历史记录", store.history().size() + " 条", v -> {
             p.dismiss();
             showHistory();
         }));
-        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "标签页", tabs.size() + " 个", v -> {
+            p.dismiss();
+            showTabsPanel();
+        }));
+
+        // ---- 广告拦截 ----
+        menuSection(p, "广告拦截");
         p.body.addView(BrowserUi.rowAction(this, "广告拦截",
                 "内置域名规则 + 自定义隐藏", AdBlocker.enabled(this) ? "已开启" : "已关闭",
                 AdBlocker.enabled(this) ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
@@ -3206,40 +3877,37 @@ public class BrowserActivity extends BaseActivity {
                 toast("标记模式已开启，点击要隐藏的元素");
             }
         }));
-        p.body.addView(BrowserUi.rowAction(this, "网页切换",
-                "手机 / 电脑 / Win Chrome", uaLabel(store.uaMode()),
+        p.body.addView(BrowserUi.rowAction(this, "标记的广告",
+                "查看 / 删除所有站点已标记的广告元素",
+                AdBlocker.totalRuleCount(this) + " 条", BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    showAdRulesManager();
+                }));
+        p.body.addView(BrowserUi.rowAction(this, "广告拦截与标记",
+                "拦截广告域名，标记页面上的广告块",
+                AdBlocker.enabled(this) ? "已开启" : "已关闭",
                 BrowserUi.blue(this), v -> {
                     p.dismiss();
-                    cycleUa();
+                    showAdPanel();
                 }));
-        p.body.addView(BrowserUi.divider(this));
-        p.body.addView(BrowserUi.rowAction(this, "无痕模式",
-                "不记录历史，退出时清理缓存与 Cookie", incognito ? "已开启" : "已关闭",
-                incognito ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
-                    setIncognito(!incognito);
+
+        // ---- 工具 ----
+        menuSection(p, "工具");
+        p.body.addView(BrowserUi.row(this, "扩展与油猴脚本",
+                store.enabledScriptCount() + " 个脚本启用中", v -> {
                     p.dismiss();
+                    showScriptsPanel();
                 }));
-        p.body.addView(BrowserUi.row(this, "小窗播放",
-                fullscreenShowing ? "把当前全屏视频缩成小窗" : "让视频全屏后点右上角小窗",
-                v -> {
+        p.body.addView(BrowserUi.row(this, "WebDAV 同步",
+                store.davUrl().isEmpty() ? "未配置" : store.davUrl(), v -> {
                     p.dismiss();
-                    if (!fullscreenShowing) {
-                        toast("请先让视频全屏播放");
-                        return;
-                    }
-                    enterPipMode();
+                    showWebDavPanel();
                 }));
-        p.body.addView(BrowserUi.divider(this));
-        p.body.addView(BrowserUi.row(this, "外观与胶囊",
-                "悬浮胶囊 / 滑动隐藏 / 前进后退 / 透明度", v -> {
-                    p.dismiss();
-                    showAppearancePanel();
-                }));
-        p.body.addView(BrowserUi.divider(this));
         p.body.addView(BrowserUi.row(this, "分享本页", null, v -> {
             p.dismiss();
             sharePage();
         }));
+
         p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
         p.show();
     }
@@ -4400,7 +5068,10 @@ public class BrowserActivity extends BaseActivity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         int pad = BrowserUi.dp(this, 14);
-        col.setPadding(pad, BrowserUi.dp(this, 10), pad, 0);
+        // 浏览器是 edge-to-edge，全屏页要自己让出状态栏，否则返回键和标题会压在时间/电量上
+        int topPad = BrowserUi.dp(this, 10)
+                + (statusBarInset > 0 ? statusBarInset : BrowserUi.dp(this, 24));
+        col.setPadding(pad, topPad, pad, BrowserUi.dp(this, 12));
         page.addView(col, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -4985,10 +5656,12 @@ public class BrowserActivity extends BaseActivity {
         if (web != null) {
             web.onResume();
         }
+        startScrimSampler();
     }
 
     @Override
     protected void onPause() {
+        stopScrimSampler();
         if (web != null) {
             web.onPause();
         }
@@ -5108,6 +5781,13 @@ public class BrowserActivity extends BaseActivity {
         }
 
         @JavascriptInterface
+        public void markBox(final String selector, final String tag, final String text,
+                            final float left, final float top, final float width,
+                            final float height) {
+            main.post(() -> onMarkBox(selector, tag, text, left, top, width, height));
+        }
+
+        @JavascriptInterface
         public void search(final String q) {
             main.post(() -> navigate(q));
         }
@@ -5129,7 +5809,12 @@ public class BrowserActivity extends BaseActivity {
 
         @JavascriptInterface
         public void scroll(final float y) {
-            main.post(() -> onPageScroll(y));
+            main.post(() -> onPageScroll(y, 0));
+        }
+
+        @JavascriptInterface
+        public void scroll(final float y, final float delta) {
+            main.post(() -> onPageScroll(y, delta));
         }
 
         @JavascriptInterface

@@ -42,6 +42,8 @@ public class BrowserStore {
     private static final String KEY_SEARCH_ENGINE = "lb_search_engine";
     private static final String KEY_SEARCH_CUSTOM_NAME = "lb_search_custom_name";
     private static final String KEY_SEARCH_CUSTOM_URL = "lb_search_custom_url";
+    /** 新装默认搜索引擎：夸克。 */
+    public static final String SEARCH_DEFAULT = "quark";
 
     /** 下载方式：系统下载管理器 / 内置下载（二选一，默认内置）。 */
     public static final String DOWNLOAD_SYSTEM = "system";
@@ -58,7 +60,7 @@ public class BrowserStore {
     /** 顶栏槽位：0~2 在网页框左侧，3~5 在右侧；左上角第一个默认新建标签页。 */
     private static final String[] TOP_DEFAULTS = {
             "newtab", "history", "bookmarks",
-            "refresh", "menu", "downloads"
+            "menu", "refresh", "downloads"
     };
 
     /** 深浅色模式：跟随系统 / 浅色 / 深色。 */
@@ -84,9 +86,11 @@ public class BrowserStore {
     }
 
     private final SharedPreferences prefs;
+    private final Context app;
 
     public BrowserStore(Context c) {
-        prefs = c.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        app = c.getApplicationContext();
+        prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
     public SharedPreferences prefs() {
@@ -488,12 +492,12 @@ public class BrowserStore {
 
     /** 搜索引擎：内置 key，或 custom 使用自定义名称与模板。 */
     public String searchEngine() {
-        String v = prefs.getString(KEY_SEARCH_ENGINE, "bing");
-        return v == null || v.isEmpty() ? "bing" : v;
+        String v = prefs.getString(KEY_SEARCH_ENGINE, SEARCH_DEFAULT);
+        return v == null || v.isEmpty() ? SEARCH_DEFAULT : v;
     }
 
     public void setSearchEngine(String key) {
-        prefs.edit().putString(KEY_SEARCH_ENGINE, key == null ? "bing" : key).apply();
+        prefs.edit().putString(KEY_SEARCH_ENGINE, key == null ? SEARCH_DEFAULT : key).apply();
     }
 
     public String customSearchName() {
@@ -553,9 +557,9 @@ public class BrowserStore {
         putAction(KEY_DOCK_ACTIONS, slot, action == null ? DOCK_DEFAULTS[slot] : action);
     }
 
-    /** 底栏按钮数量，默认 5 个，最多 8 个。 */
+    /** 底栏按钮数量，默认 6 个，最多 8 个。 */
     public int dockCount() {
-        return Math.max(3, Math.min(8, prefs.getInt(KEY_DOCK_COUNT, 5)));
+        return Math.max(3, Math.min(8, prefs.getInt(KEY_DOCK_COUNT, 6)));
     }
 
     public void setDockCount(int count) {
@@ -587,9 +591,9 @@ public class BrowserStore {
         putAction(KEY_TOP_ACTIONS, slot, action == null ? TOP_DEFAULTS[slot] : action);
     }
 
-    /** 顶栏每侧胶囊数量，0~3，默认每侧 2 个（共 4 个）。 */
+    /** 顶栏每侧胶囊数量，0~3，默认每侧 1 个（左新建标签、右菜单）。 */
     public int topPerSide() {
-        return Math.max(0, Math.min(3, prefs.getInt(KEY_TOP_PER_SIDE, 2)));
+        return Math.max(0, Math.min(3, prefs.getInt(KEY_TOP_PER_SIDE, 1)));
     }
 
     public void setTopPerSide(int count) {
@@ -686,6 +690,8 @@ public class BrowserStore {
                 arr.put(UserScripts.toJson(s));
             }
             root.put("scripts", arr);
+            // 标记的广告规则一起走备份，换机/多端不用重新标一遍
+            root.put("adRules", AdBlocker.exportRules(app));
         } catch (Exception ignored) {
         }
         return root.toString();
@@ -764,6 +770,10 @@ public class BrowserStore {
                     local.add(s);
                 }
                 saveScripts(local);
+            }
+            JSONObject remoteAdRules = root.optJSONObject("adRules");
+            if (remoteAdRules != null) {
+                AdBlocker.mergeRules(app, remoteAdRules);
             }
         } catch (Exception ignored) {
         }

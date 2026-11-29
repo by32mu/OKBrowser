@@ -106,13 +106,40 @@
                         android:importantForAutofill="no"
                         android:inputType="textUri"
                         android:maxLines="1"
-                        android:paddingLeft="16dp"
-                        android:paddingRight="16dp"
+                        android:paddingLeft="45dp"
+                        android:paddingRight="49dp"
                         android:selectAllOnFocus="true"
                         android:singleLine="true"
                         android:textColor="@color/lb_text_primary"
                         android:textColorHint="@color/lb_text_secondary"
                         android:textSize="13.5sp" />
+
+                    <ImageView
+                        android:id="@+id/lbAddrSearch"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
+                        android:layout_gravity="start|center_vertical"
+                        android:layout_marginLeft="8dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:clickable="true"
+                        android:contentDescription="切换搜索引擎"
+                        android:focusable="false"
+                        android:padding="7dp"
+                        android:src="@drawable/lb_ic_search"
+                        android:tint="@color/lb_text_secondary" />
+
+                    <ImageButton
+                        android:id="@+id/lbAddrRefresh"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
+                        android:layout_gravity="end|center_vertical"
+                        android:layout_marginRight="6dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="刷新"
+                        android:padding="7dp"
+                        android:scaleType="fitCenter"
+                        android:src="@drawable/lb_ic_refresh"
+                        android:tint="@color/lb_text_secondary" />
 
                     <ProgressBar
                         android:id="@+id/lbProgress"
