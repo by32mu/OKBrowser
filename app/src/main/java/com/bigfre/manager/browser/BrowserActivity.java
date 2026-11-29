@@ -377,10 +377,14 @@ public class BrowserActivity extends BaseActivity {
                 }
             }
         });
-        // 菜单没有默认占用底栏槽位，长按地址栏也能打开设置页
+        // 长按地址栏直接复制当前网页链接（无论显示网址还是网页名称）
         address.setOnLongClickListener(v -> {
             hideKeyboard();
-            showMenu();
+            if (isHome() || currentUrl == null || currentUrl.isEmpty()) {
+                toast("请先打开网页");
+                return true;
+            }
+            copyLink(currentUrl);
             return true;
         });
 
