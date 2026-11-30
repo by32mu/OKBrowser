@@ -8,6 +8,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -19,6 +20,7 @@ import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -40,6 +42,7 @@ import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.Window;
+import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
@@ -166,6 +169,7 @@ public class BrowserActivity extends BaseActivity {
     private final LinkedHashSet<String> adCheckedRules = new LinkedHashSet<>();
     private boolean incognito;
     private boolean autoHidden;
+    /** 网页内嵌视频播放时自动隐藏顶/底胶囊，暂停或结束恢复。 */
     /** 返回/前进时若胶囊是滑动隐藏的，新页面加载后继续保持隐藏。 */
     private boolean keepBarsHiddenOnNextPage;
     private boolean immersive;
@@ -189,6 +193,13 @@ public class BrowserActivity extends BaseActivity {
     private int topBarHeight;
     private int dockHeight;
     private boolean fullscreenShowing;
+    /** 全屏视频手势：左侧亮度、右侧音量。 */
+    private VideoGestureLayer videoGestureLayer;
+    private TextView videoGestureHint;
+    private float savedScreenBrightness = -1f;
+    private float videoBrightness = -1f;
+    private int videoVolume = -1;
+    private int videoVolumeMax = 15;
     /** 累计滚动位移，达到阈值才收放胶囊（站点往往每次只滚几像素）。 */
     private float pendingScrollDy;
     private long lastJsScrollAt;
@@ -201,9 +212,12 @@ public class BrowserActivity extends BaseActivity {
             if (web == null || isHome() || immersive || fullscreenShowing || isFinishing()) {
                 return;
             }
-            // web.draw() 会强制整棵视图树重绘，滑动过程中采样会让页面发涩
-            if (SystemClock.uptimeMillis() - lastJsScrollAt < 700) {
-                main.postDelayed(this, 800);
+            // web.draw() 会强制整棵视图树重绘，滑动/惯性滚动期间采样会让页面发涩。
+            // 只看 JS 滚动上报不够：transform 滚动或脚本没派发 scroll 时 lastJsScrollAt
+            // 不会更新，采样正好落在用户滑动中间。手指活动也一起作为静默判据。
+            long now = SystemClock.uptimeMillis();
+            if (now - lastJsScrollAt < 1200 || now - lastTouchAt < 1200) {
+                main.postDelayed(this, 600);
                 return;
             }
             sampleWebTopPixel(web);
@@ -483,7 +497,8 @@ public class BrowserActivity extends BaseActivity {
     private static final String[] DOCK_ACTIONS = {
             "newtab", "tabs", "bookmark", "home", "bookmarks", "ua", "video",
             "menu", "mark", "history", "downloads", "share", "back", "forward",
-            "refresh", "incognito", "reopen", "fullscreen"
+            "refresh", "incognito", "reopen", "fullscreen",
+            "savepage", "savedpages", "adblock", "scripts", "dav", "pip"
     };
 
     private static final int[] TOP_IDS = {
@@ -530,6 +545,18 @@ public class BrowserActivity extends BaseActivity {
                 return "上次关闭的网页";
             case "fullscreen":
                 return "全屏模式";
+            case "savepage":
+                return "保存网页";
+            case "savedpages":
+                return "保存网页记录";
+            case "adblock":
+                return "广告拦截";
+            case "scripts":
+                return "油猴脚本";
+            case "dav":
+                return "WebDAV 同步";
+            case "pip":
+                return "小窗播放";
             default:
                 return "菜单";
         }
@@ -570,6 +597,18 @@ public class BrowserActivity extends BaseActivity {
                 return R.drawable.lb_ic_restore_page;
             case "fullscreen":
                 return R.drawable.lb_ic_fullscreen;
+            case "savepage":
+                return R.drawable.lb_ic_savepage;
+            case "savedpages":
+                return R.drawable.lb_ic_savedpages;
+            case "adblock":
+                return R.drawable.lb_ic_shield;
+            case "scripts":
+                return R.drawable.lb_ic_scripts;
+            case "dav":
+                return R.drawable.lb_ic_cloud_up;
+            case "pip":
+                return R.drawable.lb_ic_pip;
             case "menu":
             default:
                 return R.drawable.lb_ic_menu;
@@ -596,6 +635,8 @@ public class BrowserActivity extends BaseActivity {
             });
         }
         applyDockIcons();
+        // 面板返回手势钩子：返回键/返回手势/“返回”按钮统一逐层回退
+        BrowserUi.backHook = this::handlePanelBack;
     }
 
     private void applyDockIcons() {
@@ -671,10 +712,11 @@ public class BrowserActivity extends BaseActivity {
 
     private void applySlotIcon(ImageButton b, String action) {
         b.setImageResource(dockIcon(action));
-        // 无痕模式 / 标记模式开启时，对应按钮高亮显示当前状态
+        // 无痕模式 / 标记模式 / 广告拦截开启时，对应按钮高亮显示当前状态
         boolean activeIncognito = incognito && "incognito".equals(action);
         boolean activeMark = markMode && "mark".equals(action);
-        b.setImageTintList(ColorStateList.valueOf(activeIncognito || activeMark
+        boolean activeAdblock = AdBlocker.enabled(this) && "adblock".equals(action);
+        b.setImageTintList(ColorStateList.valueOf(activeIncognito || activeMark || activeAdblock
                 ? BrowserUi.blue(this) : BrowserUi.icon(this)));
     }
 
@@ -745,16 +787,86 @@ public class BrowserActivity extends BaseActivity {
             case "fullscreen":
                 setFullscreenMode(!immersive);
                 break;
+            case "savepage":
+                saveWebArchive();
+                break;
+            case "savedpages":
+                showSavedPagesPanel();
+                break;
+            case "adblock": {
+                boolean to = !AdBlocker.enabled(this);
+                AdBlocker.setEnabled(this, to);
+                toast(to ? "广告拦截已开启" : "广告拦截已关闭");
+                applyDockIcons();
+                break;
+            }
+            case "scripts":
+                showScriptsPanel();
+                break;
+            case "dav":
+                showWebDavPanel();
+                break;
+            case "pip":
+                if (fullscreenShowing) {
+                    enterPipMode();
+                } else {
+                    toast("请先让视频全屏播放");
+                }
+                break;
             default:
                 showMenu();
                 break;
         }
     }
 
+    /** 面板返回栈：每层存"重新打开该面板"的动作，供返回按钮/返回手势逐层回退。 */
+    private final java.util.ArrayDeque<Runnable> panelStack = new java.util.ArrayDeque<>();
+    /** 进入更深面板时的静默 dismiss 抑制标志。 */
+    private boolean panelJumping;
+
+    /** 打开下一层面板：静默关闭当前面板，并压栈返回层级。 */
+    private void openChild(Runnable reopenParent, Runnable openChildPanel) {
+        BrowserUi.Panel cur = BrowserUi.activePanel();
+        if (cur != null) {
+            panelJumping = true;
+            cur.dialog.dismiss();
+            panelJumping = false;
+        }
+        if (reopenParent != null) {
+            panelStack.push(reopenParent);
+        }
+        openChildPanel.run();
+    }
+
+    /** 返回上一层（返回按钮/返回手势）：回退到栈顶面板；无层级时交给默认关闭。 */
+    private boolean handlePanelBack() {
+        if (!panelStack.isEmpty()) {
+            Runnable reopen = panelStack.pop();
+            BrowserUi.Panel cur = BrowserUi.activePanel();
+            if (cur != null) {
+                panelJumping = true;
+                cur.dialog.dismiss();
+                panelJumping = false;
+            }
+            reopen.run();
+            return true;
+        }
+        panelStack.clear();
+        return false;
+    }
+
     private void showDockSlotPanel(final int slot) {
         final String current = store.dockAction(slot);
-        BrowserUi.Panel p = BrowserUi.listPanel(this, "自定义底栏按钮");
+        // 使用中的选项置顶，其余保持原顺序
+        java.util.List<String> ordered = new java.util.ArrayList<>();
+        ordered.add(current);
         for (final String action : DOCK_ACTIONS) {
+            if (!action.equals(current)) {
+                ordered.add(action);
+            }
+        }
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "自定义底栏按钮");
+        for (final String action : ordered) {
             p.body.addView(BrowserUi.rowAction(this, dockActionLabel(action),
                     "长按底栏任意按钮可再次修改", action.equals(current) ? "使用中" : "设为",
                     action.equals(current) ? BrowserUi.blue(this) : BrowserUi.secondary(this),
@@ -766,7 +878,7 @@ public class BrowserActivity extends BaseActivity {
                     }));
             p.body.addView(BrowserUi.divider(this));
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -784,7 +896,7 @@ public class BrowserActivity extends BaseActivity {
                     }));
             p.body.addView(BrowserUi.divider(this));
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -928,7 +1040,7 @@ public class BrowserActivity extends BaseActivity {
             p.dismiss();
             newTab();
         }));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -995,6 +1107,13 @@ public class BrowserActivity extends BaseActivity {
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
+                // 多指捏合交给 WebView 原生处理（放大/缩小网页），边缘手势完全不介入
+                if (e.getPointerCount() > 1) {
+                    tracking = false;
+                    fired = false;
+                    verticalAccum = 0;
+                    return false;
+                }
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         downX = e.getX();
@@ -1059,6 +1178,8 @@ public class BrowserActivity extends BaseActivity {
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
                         tracking = false;
+                        // 离手后仍有惯性滚动，这段时间也不做像素采样
+                        lastTouchAt = SystemClock.uptimeMillis();
                         return false;
                     default:
                         return false;
@@ -1175,7 +1296,7 @@ public class BrowserActivity extends BaseActivity {
         showClipTip(text, url);
     }
 
-    /** 底部浮出提示条：链接可直接打开，纯文字可直接搜索。 */
+    /** 顶部浮出提示条（地址栏下方）：链接可直接打开，纯文字可直接搜索。 */
     private void showClipTip(final String text, final String url) {
         removeClipTip();
         ViewGroup content = findViewById(R.id.lbContent);
@@ -1192,16 +1313,16 @@ public class BrowserActivity extends BaseActivity {
         box.setPadding(ph, pv, BrowserUi.dp(this, 8), pv);
 
         String show = isLink ? url.replaceFirst("^https?://", "") : text;
-        if (show.length() > 46) {
-            show = show.substring(0, 43) + "…";
+        if (show.length() > 22) {
+            show = show.substring(0, 20) + "…";
         }
         TextView label = BrowserUi.text(this,
                 (isLink ? "打开剪贴板链接：" : "搜索剪贴板内容：") + show, 12.5f,
                 BrowserUi.primary(this), false);
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        box.addView(label, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(label, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView open = BrowserUi.text(this, isLink ? "打开" : "搜索", 13f,
                 BrowserUi.blue(this), true);
@@ -1223,13 +1344,14 @@ public class BrowserActivity extends BaseActivity {
         close.setOnClickListener(v -> removeClipTip());
         box.addView(close);
 
+        // 放在地址栏下方，宽度随内容收缩并居中（不再通栏）
+        int topBarBottom = statusBarInset + BrowserUi.dp(this, 6) + measuredTopBarHeight();
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         lp.leftMargin = BrowserUi.dp(this, 10);
         lp.rightMargin = BrowserUi.dp(this, 10);
-        lp.bottomMargin = bottomHiddenNow()
-                ? BrowserUi.dp(this, 28) : measuredDockHeight() + BrowserUi.dp(this, 18);
+        lp.topMargin = topBarBottom + BrowserUi.dp(this, 8);
         content.addView(box, lp);
         clipTip = box;
         box.setAlpha(0f);
@@ -1683,19 +1805,56 @@ public class BrowserActivity extends BaseActivity {
             }
             fullscreenShowing = true;
             customViewCallback = callback;
+            rememberVideoBrightnessAndVolume();
             fullscreen.removeAllViews();
             fullscreen.addView(view, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            fullscreen.addView(buildPipButton(), buildPipLayoutParams());
+            // 手势层铺在视频上方：左半屏调亮度、右半屏调音量，点击透传给视频播放器
+            videoGestureLayer = new VideoGestureLayer(BrowserActivity.this);
+            fullscreen.addView(videoGestureLayer, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            // 顶部工具条：返回 / 小窗 / 下载 / 横竖屏，四个图标同一行、同一水平线
+            fullscreen.addView(buildVideoToolbar(), buildVideoToolbarParams());
+            // 手势提示（亮度/音量百分比），默认隐藏
+            videoGestureHint = BrowserUi.text(BrowserActivity.this, "", 15f, Color.WHITE, true);
+            GradientDrawable hintBg = new GradientDrawable();
+            hintBg.setColor(0xB3000000);
+            hintBg.setCornerRadius(BrowserUi.dp(BrowserActivity.this, 10));
+            videoGestureHint.setBackground(hintBg);
+            videoGestureHint.setGravity(Gravity.CENTER);
+            int hp = BrowserUi.dp(BrowserActivity.this, 11);
+            videoGestureHint.setPadding(hp * 2, hp, hp * 2, hp);
+            videoGestureHint.setVisibility(View.GONE);
+            fullscreen.addView(videoGestureHint, buildVideoHintParams());
             fullscreen.setVisibility(View.VISIBLE);
+            // 只有进入视频全屏才隐藏顶/底胶囊；普通网页内播放不隐藏
+            updateBarVisibility(true);
+            // 点全屏键直接横屏播放；退出全屏时 onHideCustomView() 会恢复跟随系统方向
+            try {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            } catch (Exception ignored) {
+            }
         }
 
         @Override
         public void onHideCustomView() {
             fullscreenShowing = false;
             customViewCallback = null;
+            restoreVideoBrightness();
+            // 退出全屏恢复跟随系统方向，避免被锁在横屏
+            try {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            } catch (Exception ignored) {
+            }
+            if (videoGestureHint != null) {
+                videoGestureHint.setVisibility(View.GONE);
+            }
+            videoGestureLayer = null;
+            videoGestureHint = null;
             fullscreen.removeAllViews();
             fullscreen.setVisibility(View.GONE);
+            // 退出视频全屏，恢复顶/底胶囊
+            updateBarVisibility(true);
         }
 
         @Override
@@ -1913,11 +2072,11 @@ public class BrowserActivity extends BaseActivity {
     // ---------------- 胶囊显隐与透明度 ----------------
 
     private boolean topHiddenNow() {
-        return store.hideTop() || autoHidden || immersive;
+        return store.hideTop() || autoHidden || fullscreenShowing || immersive;
     }
 
     private boolean bottomHiddenNow() {
-        return store.hideBottom() || autoHidden || immersive;
+        return store.hideBottom() || autoHidden || fullscreenShowing || immersive;
     }
 
     /** 手动开关、悬浮模式、透明度、导航按钮统一刷新（无动画）。 */
@@ -2248,6 +2407,8 @@ public class BrowserActivity extends BaseActivity {
                     android.graphics.Bitmap.Config.ARGB_8888);
             android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
             canvas.translate(-w / 2f, -2f);
+            // 只让 WebView 画顶部这一像素，避免为了取一个颜色重绘整页
+            canvas.clipRect(0, 0, 1, 1);
             view.draw(canvas);
             int color = bmp.getPixel(0, 0);
             bmp.recycle();
@@ -2349,7 +2510,8 @@ public class BrowserActivity extends BaseActivity {
     // ---------------- 网页模式（手机 / 电脑 / Win Chrome） ----------------
 
     private static final String[] UA_MODES = {
-            BrowserStore.UA_MOBILE, BrowserStore.UA_DESKTOP, BrowserStore.UA_WIN_CHROME
+            BrowserStore.UA_MOBILE, BrowserStore.UA_DESKTOP, BrowserStore.UA_WIN_CHROME,
+            BrowserStore.UA_CUSTOM
     };
 
     private String uaLabel(String mode) {
@@ -2358,6 +2520,9 @@ public class BrowserActivity extends BaseActivity {
         }
         if (BrowserStore.UA_WIN_CHROME.equals(mode)) {
             return "Win Chrome";
+        }
+        if (BrowserStore.UA_CUSTOM.equals(mode)) {
+            return "自定义";
         }
         return "手机";
     }
@@ -2368,6 +2533,13 @@ public class BrowserActivity extends BaseActivity {
         }
         if (BrowserStore.UA_WIN_CHROME.equals(mode)) {
             return "Windows 桌面 Chrome 标识";
+        }
+        if (BrowserStore.UA_CUSTOM.equals(mode)) {
+            String ua = store.customUa();
+            if (ua.isEmpty()) {
+                return "点击填写自定义浏览器标识";
+            }
+            return ua.length() > 40 ? ua.substring(0, 40) + "…" : ua;
         }
         return "安卓手机标识";
     }
@@ -2389,6 +2561,9 @@ public class BrowserActivity extends BaseActivity {
             s.setUserAgentString(DESKTOP_UA);
         } else if (BrowserStore.UA_WIN_CHROME.equals(mode)) {
             s.setUserAgentString(WIN_CHROME_UA);
+        } else if (BrowserStore.UA_CUSTOM.equals(mode)) {
+            String ua = store.customUa();
+            s.setUserAgentString(ua.isEmpty() ? null : ua);
         } else {
             s.setUserAgentString(null);
         }
@@ -2400,6 +2575,9 @@ public class BrowserActivity extends BaseActivity {
         }
         if (BrowserStore.UA_WIN_CHROME.equals(mode)) {
             return R.drawable.lb_ic_chrome;
+        }
+        if (BrowserStore.UA_CUSTOM.equals(mode)) {
+            return R.drawable.lb_ic_phone;
         }
         return R.drawable.lb_ic_phone;
     }
@@ -2413,11 +2591,22 @@ public class BrowserActivity extends BaseActivity {
         toast("已切换到" + uaLabel(mode) + "模式");
     }
 
-    /** 按勾选的模式循环切换；未勾选的模式跳过。 */
+    /** 该模式是否可用：自定义模式需要已填写标识才进入循环。 */
+    private boolean uaUsable(String mode) {
+        if (!store.uaAllowed(mode)) {
+            return false;
+        }
+        if (BrowserStore.UA_CUSTOM.equals(mode)) {
+            return !store.customUa().isEmpty();
+        }
+        return true;
+    }
+
+    /** 按勾选的模式循环切换；未勾选或不可用的模式跳过。 */
     private void cycleUa() {
         List<String> allowed = new ArrayList<>();
         for (String mode : UA_MODES) {
-            if (store.uaAllowed(mode)) {
+            if (uaUsable(mode)) {
                 allowed.add(mode);
             }
         }
@@ -2432,11 +2621,11 @@ public class BrowserActivity extends BaseActivity {
 
     /** 当前模式被取消勾选时，自动落到第一个仍勾选的模式。 */
     private void ensureUaModeValid() {
-        if (store.uaAllowed(store.uaMode())) {
+        if (uaUsable(store.uaMode())) {
             return;
         }
         for (String mode : UA_MODES) {
-            if (store.uaAllowed(mode)) {
+            if (uaUsable(mode)) {
                 store.setUaMode(mode);
                 applyUa();
                 return;
@@ -2449,9 +2638,14 @@ public class BrowserActivity extends BaseActivity {
         p.body.addView(BrowserUi.sectionLabel(this, "点底栏按钮按勾选的模式循环切换"));
         for (final String mode : UA_MODES) {
             boolean current = mode.equals(store.uaMode());
+            boolean isCustom = BrowserStore.UA_CUSTOM.equals(mode);
             p.body.addView(BrowserUi.row(this,
                     uaLabel(mode) + (current ? "（当前）" : ""), uaDesc(mode), v -> {
                         p.dismiss();
+                        if (isCustom) {
+                            showCustomUaPanel();
+                            return;
+                        }
                         setUaModeNow(mode);
                     }));
             p.body.addView(BrowserUi.divider(this));
@@ -2473,7 +2667,42 @@ public class BrowserActivity extends BaseActivity {
                         showUaPanel();
                     }));
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
+        p.show();
+    }
+
+    /** 编辑自定义浏览器标识。 */
+    private void showCustomUaPanel() {
+        BrowserUi.Panel p = BrowserUi.panel(this, "自定义浏览器标识");
+        p.body.addView(BrowserUi.sectionLabel(this,
+                "填入完整 UA 字符串，保存后作为「自定义」模式"));
+        final EditText ua = davField("User-Agent", store.customUa(), false);
+        ua.setSingleLine(false);
+        ua.setMinLines(4);
+        ua.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        ua.setGravity(Gravity.TOP | Gravity.START);
+        ua.setHint("例如：Mozilla/5.0 (Windows NT 10.0; Win64; x64) …");
+        p.body.addView(ua);
+        p.addAction("取消", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addAction("保存", BrowserUi.blue(this), v -> {
+            String value = ua.getText().toString().trim();
+            store.setCustomUa(value);
+            p.dismiss();
+            if (value.isEmpty()) {
+                // 清空后如果正停留在自定义模式，回落到手机模式
+                if (BrowserStore.UA_CUSTOM.equals(store.uaMode())) {
+                    setUaModeNow(BrowserStore.UA_MOBILE);
+                } else {
+                    toast("已清空自定义标识");
+                }
+            } else {
+                // 保存即切换到自定义模式并立即生效
+                setUaModeNow(BrowserStore.UA_CUSTOM);
+            }
+            showUaPanel();
+        });
         p.show();
     }
 
@@ -2589,7 +2818,7 @@ public class BrowserActivity extends BaseActivity {
         }
         p.body.addView(BrowserUi.sectionLabel(this,
                 "本次已拦截 " + blockedCount.get() + " 个广告请求"));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -2735,7 +2964,7 @@ public class BrowserActivity extends BaseActivity {
         }
         p.body.addView(BrowserUi.sectionLabel(this,
                 "共 " + total + " 条，会随 WebDAV 备份一起同步"));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -3065,25 +3294,19 @@ public class BrowserActivity extends BaseActivity {
             editingUrlDraft = null;
             showBookmarkEditDialog(null);
         });
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
     // ---------------- 主页定制（书签 / 壁纸 / Logo） ----------------
 
     /** 首次升级时把原来主页的四个快捷入口放入书签，可直接编辑或删除。 */
+    /** 新装不再预置默认书签，主页书签网格初始为空（只保留「添加书签」入口）。 */
     private void seedHomeBookmarksOnce() {
         if (store.prefs().getBoolean("lb_home_seeded", false)) {
             return;
         }
         store.prefs().edit().putBoolean("lb_home_seeded", true).apply();
-        if (!store.bookmarks().isEmpty()) {
-            return;
-        }
-        store.addBookmark("https://github.com", "GitHub");
-        store.addBookmark("https://www.zhihu.com", "知乎");
-        store.addBookmark("https://www.bilibili.com", "哔哩哔哩");
-        store.addBookmark("https://www.baidu.com", "百度");
     }
 
     /** 主页网页发出的书签长按菜单。 */
@@ -3134,7 +3357,7 @@ public class BrowserActivity extends BaseActivity {
             refreshHomeBookmarks();
             toast("书签已删除");
         }));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -3155,35 +3378,32 @@ public class BrowserActivity extends BaseActivity {
                     p.dismiss();
                     showHomeBookmarkPicker();
                 }));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
-    /** 选择不在主页上的已有书签，加入主页网格。 */
+    /** 从已有书签里挑选放到主页，再次点击即从主页移除。 */
     private void showHomeBookmarkPicker() {
-        List<BrowserStore.Item> candidates = new ArrayList<>();
-        for (BrowserStore.Item it : store.bookmarks()) {
-            if (!it.home) {
-                candidates.add(it);
-            }
-        }
+        List<BrowserStore.Item> list = store.bookmarks();
         BrowserUi.Panel p = BrowserUi.listPanel(this, "选择书签");
-        if (candidates.isEmpty()) {
-            p.body.addView(BrowserUi.row(this, "没有可添加的书签",
-                    "书签列表里的书签都已在主页", null));
+        if (list.isEmpty()) {
+            p.body.addView(BrowserUi.row(this, "还没有书签",
+                    "打开网页后收藏，再回来挑选放到主页", null));
         }
-        for (final BrowserStore.Item it : candidates) {
+        for (final BrowserStore.Item it : list) {
+            final boolean onHome = it.home;
             p.body.addView(BrowserUi.rowAction(this, it.title, it.url,
-                    "添加", BrowserUi.blue(this), v -> {
-                        store.setBookmarkHome(it.url, true);
+                    onHome ? "移除" : "添加",
+                    onHome ? BrowserUi.danger(this) : BrowserUi.blue(this), v -> {
+                        store.setBookmarkHome(it.url, !onHome);
                         refreshHomeBookmarks();
                         p.dismiss();
-                        toast("已添加到主页");
+                        toast(onHome ? "已从主页移除" : "已添加到主页");
                         showHomeBookmarkPicker();
                     }));
             p.body.addView(BrowserUi.divider(this));
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addAction("完成", BrowserUi.blue(this), v -> p.dismiss());
         p.show();
     }
 
@@ -3451,6 +3671,7 @@ public class BrowserActivity extends BaseActivity {
             // 自定义壁纸时隐藏顶部说明与底部提示文字
             cfg.put("hideSub", !wallpaper.isEmpty());
             cfg.put("hideTip", !wallpaper.isEmpty());
+            cfg.put("hideTipBar", store.homeTipBarHidden());
             cfg.put("searchName", searchEngineName());
             JSONArray arr = new JSONArray();
             for (BrowserStore.Item it : store.bookmarks()) {
@@ -3466,6 +3687,12 @@ public class BrowserActivity extends BaseActivity {
             cfg.put("bookmarks", arr);
             web.evaluateJavascript("window.LB_APPLY&&LB_APPLY("
                     + JSONObject.quote(cfg.toString()) + ")", null);
+            // 返回主页时清掉搜索框残留焦点与光标，避免没输入时光标一直闪
+            web.evaluateJavascript("(function(){try{var q=document.getElementById('q');"
+                    + "if(q){q.blur();q.value='';}"
+                    + "if(document.activeElement&&document.activeElement.blur){document.activeElement.blur();}"
+                    + "}catch(e){}})()", null);
+            hideKeyboard();
             // 有壁纸时状态栏取壁纸顶部颜色，和网页画面无缝衔接
             updateHomeStatus(wallpaper.isEmpty());
             // 搜索框与书签网格宽度对齐底部胶囊
@@ -3591,7 +3818,7 @@ public class BrowserActivity extends BaseActivity {
                 }));
         p.body.addView(BrowserUi.sectionLabel(this,
                 "设置壁纸后会隐藏主页顶部的说明文字和底部提示，保持画面干净"));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -3652,7 +3879,7 @@ public class BrowserActivity extends BaseActivity {
                     p.dismiss();
                     showCustomSearchPanel();
                 }));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -3706,134 +3933,74 @@ public class BrowserActivity extends BaseActivity {
                 toast("历史记录已清空");
             });
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
-    /** 菜单分组小标题。 */
+    /** 菜单分组小标题（纯分组标签，不折叠）。 */
     private void menuSection(BrowserUi.Panel p, String title) {
-        TextView t = BrowserUi.text(this, title, 11.5f, BrowserUi.secondary(this), true);
+        TextView t = BrowserUi.text(this, title, 13f, BrowserUi.secondary(this), true);
         int l = BrowserUi.dp(this, 12);
         t.setPadding(l, BrowserUi.dp(this, 13), l, BrowserUi.dp(this, 1));
         p.body.addView(t);
     }
 
+
     private void showMenu() {
+        panelStack.clear(); // 菜单是面板导航的根
         BrowserUi.Panel p = BrowserUi.listPanel(this, "菜单");
-
-        // ---- 下载 ----
-        menuSection(p, "下载");
-        p.body.addView(BrowserUi.row(this, "下载管理", downloadManagerHint(), v -> {
-            p.dismiss();
-            openDownloadManager();
-        }));
-        p.body.addView(BrowserUi.row(this, "下载方式", downloadModeLabel(), v -> {
-            p.dismiss();
-            showDownloadModePanel();
-        }));
-
-        // ---- 浏览 ----
-        menuSection(p, "浏览");
-        p.body.addView(BrowserUi.rowAction(this, "地址栏显示",
-                "网址显示链接开头，网页名称显示标题（如“百度”）",
-                BrowserStore.ADDRESS_TITLE.equals(store.addressMode()) ? "网页名称" : "网址",
-                BrowserUi.blue(this), v -> {
-                    boolean toTitle = !BrowserStore.ADDRESS_TITLE.equals(store.addressMode());
-                    store.setAddressMode(toTitle
-                            ? BrowserStore.ADDRESS_TITLE : BrowserStore.ADDRESS_URL);
-                    address.clearFocus();
-                    updateAddress(currentUrl);
-                    toast(toTitle ? "地址栏显示网页名称" : "地址栏显示网址");
-                    p.dismiss();
-                }));
-        p.body.addView(BrowserUi.rowAction(this, "搜索引擎",
-                "搜索、主页搜索框与复制文字搜索都会使用",
-                searchEngineName(),
-                BrowserUi.blue(this), v -> {
-                    p.dismiss();
-                    showSearchEnginePanel();
-                }));
-        p.body.addView(BrowserUi.rowAction(this, "网页切换",
-                "手机 / 电脑 / Win Chrome", uaLabel(store.uaMode()),
-                BrowserUi.blue(this), v -> {
-                    p.dismiss();
-                    cycleUa();
-                }));
-        p.body.addView(BrowserUi.rowAction(this, "无痕模式",
-                "不记录历史，退出时清理缓存与 Cookie", incognito ? "已开启" : "已关闭",
-                incognito ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
-                    setIncognito(!incognito);
-                    p.dismiss();
-                }));
-        p.body.addView(BrowserUi.row(this, "小窗播放",
-                fullscreenShowing ? "把当前全屏视频缩成小窗" : "让视频全屏后点右上角小窗",
-                v -> {
-                    p.dismiss();
-                    if (!fullscreenShowing) {
-                        toast("请先让视频全屏播放");
-                        return;
-                    }
-                    enterPipMode();
-                }));
-        p.body.addView(BrowserUi.rowAction(this, "默认打开上次关闭的网页",
-                "关闭后再打开浏览器，自动回到上次浏览的页面",
-                store.restoreLast() ? "已开启" : "已关闭",
-                store.restoreLast() ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
-                    store.setRestoreLast(!store.restoreLast());
-                    toast(store.restoreLast() ? "已开启，下次启动回到上次网页" : "已关闭");
-                    p.dismiss();
-                }));
-        p.body.addView(BrowserUi.rowAction(this, "复制链接提示",
-                "复制链接后提示打开，复制文字后提示搜索",
-                store.clipTip() ? "已开启" : "已关闭",
-                store.clipTip() ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
-                    store.setClipTip(!store.clipTip());
-                    if (!store.clipTip()) {
-                        removeClipTip();
-                    }
-                    toast(store.clipTip() ? "已开启复制提示" : "已关闭复制提示");
-                    p.dismiss();
-                }));
 
         // ---- 主页与外观 ----
         menuSection(p, "主页与外观");
-        p.body.addView(BrowserUi.rowAction(this, "主页外观",
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_palette, "主页外观",
                 "更换主页壁纸与 Logo",
                 wallpaperFile().exists() || logoFile().exists() ? "已自定义" : "默认",
-                BrowserUi.blue(this), v -> {
-                    p.dismiss();
-                    showHomeAppearancePanel();
+                wallpaperFile().exists() || logoFile().exists()
+                        ? BrowserUi.blue(this) : null,
+                v -> {
+                    openChild(this::showMenu, this::showHomeAppearancePanel);
                 }));
-        p.body.addView(BrowserUi.row(this, "外观与胶囊",
-                "悬浮胶囊 / 滑动隐藏 / 前进后退 / 透明度", v -> {
-                    p.dismiss();
-                    showAppearancePanel();
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_sliders, "外观与胶囊",
+                "悬浮胶囊 / 滑动隐藏 / 前进后退 / 透明度", null, null, v -> {
+                    openChild(this::showMenu, this::showAppearancePanel);
                 }));
-        p.body.addView(BrowserUi.row(this, "设为主页",
-                isHome() ? "内置主页" : currentUrl, v -> {
-                    if (isHome()) {
-                        toast("内置主页已是默认主页");
-                        return;
-                    }
-                    store.setHomeUrl(currentUrl);
-                    toast("已设为默认主页");
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_home, "主页",
+                isHome() ? "内置主页" : currentUrl, null, null,
+                v -> openChild(this::showMenu, this::showHomePagePanel)));
+
+        // ---- 下载 ----
+        menuSection(p, "下载");
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_download, "下载管理",
+                "查看与管理下载的文件", downloadManagerHint(), null, v -> {
                     p.dismiss();
+                    openDownloadManager();
                 }));
-        String home = store.homeUrl();
-        if (!home.isEmpty()) {
-            p.body.addView(BrowserUi.rowAction(this, "默认主页", home, "恢复内置",
-                    BrowserUi.secondary(this), v -> {
-                        store.setHomeUrl("");
-                        toast("已恢复内置主页");
-                        p.dismiss();
-                    }));
-        }
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_download, "下载方式",
+                "点按切换下载模式", downloadModeLabel(), null, v -> {
+                    openChild(this::showMenu, this::showDownloadModePanel);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_savepage, "保存网页",
+                "把当前网页离线保存为单个文件", null, null, v -> {
+                    p.dismiss();
+                    saveWebArchive();
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_savedpages, "保存网页记录",
+                "打开 / 分享 / 管理已保存的快照", savedPagesHint(), null, v -> {
+                    openChild(this::showMenu, this::showSavedPagesPanel);
+                }));
 
         // ---- 书签与历史 ----
         menuSection(p, "书签与历史");
         final boolean bookmarked = store.isBookmarked(currentUrl);
-        p.body.addView(BrowserUi.row(this, bookmarked ? "取消收藏" : "收藏本页",
-                isHome() ? "首页不可收藏" : currentUrl, v -> {
+        p.body.addView(BrowserUi.rowIcon(this,
+                bookmarked ? R.drawable.lb_ic_bookmark : R.drawable.lb_ic_bookmark_add,
+                bookmarked ? "取消收藏" : "收藏本页",
+                isHome() ? "首页不可收藏" : currentUrl, null, null, v -> {
                     if (isHome()) {
                         toast("请先打开网页");
                         return;
@@ -3848,67 +4015,209 @@ public class BrowserActivity extends BaseActivity {
                     scheduleAutoUpload();
                     p.dismiss();
                 }));
-        p.body.addView(BrowserUi.row(this, "书签", store.bookmarks().size() + " 条", v -> {
-            p.dismiss();
-            showBookmarks();
-        }));
-        p.body.addView(BrowserUi.row(this, "历史记录", store.history().size() + " 条", v -> {
-            p.dismiss();
-            showHistory();
-        }));
-        p.body.addView(BrowserUi.row(this, "标签页", tabs.size() + " 个", v -> {
-            p.dismiss();
-            showTabsPanel();
-        }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_bookmark, "书签",
+                "收藏的网页", store.bookmarks().size() + " 条", null, v -> {
+                    openChild(this::showMenu, this::showBookmarks);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_history, "历史记录",
+                "浏览过的网页", store.history().size() + " 条", null, v -> {
+                    openChild(this::showMenu, this::showHistory);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_newtab, "标签页",
+                "打开的页面", tabs.size() + " 个", null, v -> {
+                    openChild(this::showMenu, this::showTabsPanel);
+                }));
+
+        // ---- 浏览 ----
+        menuSection(p, "浏览");
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_globe, "地址栏显示",
+                "网址显示链接开头，网页名称显示标题（如“百度”）",
+                BrowserStore.ADDRESS_TITLE.equals(store.addressMode()) ? "网页名称" : "网址",
+                BrowserUi.blue(this), v -> {
+                    boolean toTitle = !BrowserStore.ADDRESS_TITLE.equals(store.addressMode());
+                    store.setAddressMode(toTitle
+                            ? BrowserStore.ADDRESS_TITLE : BrowserStore.ADDRESS_URL);
+                    address.clearFocus();
+                    updateAddress(currentUrl);
+                    toast(toTitle ? "地址栏显示网页名称" : "地址栏显示网址");
+                    p.dismiss();
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_search, "搜索引擎",
+                "搜索、主页搜索框与复制文字搜索都会使用",
+                searchEngineName(), BrowserUi.blue(this), v -> {
+                    openChild(this::showMenu, this::showSearchEnginePanel);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, uaIcon(store.uaMode()), "网页切换",
+                "手机 / 电脑 / Win Chrome / 自定义", uaLabel(store.uaMode()),
+                BrowserUi.blue(this), v -> {
+                    openChild(this::showMenu, this::showUaPanel);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_incognito, "无痕模式",
+                "不记录历史，退出时清理缓存与 Cookie", incognito ? "已开启" : "已关闭",
+                incognito ? BrowserUi.blue(this) : null, v -> {
+                    setIncognito(!incognito);
+                    p.dismiss();
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_pip, "小窗播放",
+                fullscreenShowing ? "把当前全屏视频缩成小窗" : "让视频全屏后点左上角小窗图标",
+                null, null, v -> {
+                    p.dismiss();
+                    if (!fullscreenShowing) {
+                        toast("请先让视频全屏播放");
+                        return;
+                    }
+                    enterPipMode();
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_restore_page,
+                "默认打开上次关闭的网页",
+                "关闭后再打开浏览器，自动回到上次浏览的页面",
+                store.restoreLast() ? "已开启" : "已关闭",
+                store.restoreLast() ? BrowserUi.blue(this) : null, v -> {
+                    store.setRestoreLast(!store.restoreLast());
+                    toast(store.restoreLast() ? "已开启，下次启动回到上次网页" : "已关闭");
+                    p.dismiss();
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_clipboard, "复制链接提示",
+                "复制链接后提示打开，复制文字后提示搜索",
+                store.clipTip() ? "已开启" : "已关闭",
+                store.clipTip() ? BrowserUi.blue(this) : null, v -> {
+                    store.setClipTip(!store.clipTip());
+                    if (!store.clipTip()) {
+                        removeClipTip();
+                    }
+                    toast(store.clipTip() ? "已开启复制提示" : "已关闭复制提示");
+                    p.dismiss();
+                }));
 
         // ---- 广告拦截 ----
         menuSection(p, "广告拦截");
-        p.body.addView(BrowserUi.rowAction(this, "广告拦截",
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_shield, "广告拦截",
                 "内置域名规则 + 自定义隐藏", AdBlocker.enabled(this) ? "已开启" : "已关闭",
-                AdBlocker.enabled(this) ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
+                AdBlocker.enabled(this) ? BrowserUi.blue(this) : null, v -> {
                     AdBlocker.setEnabled(this, !AdBlocker.enabled(this));
                     p.dismiss();
                 }));
-        p.body.addView(BrowserUi.row(this, "标记广告元素", "点选页面元素后隐藏", v -> {
-            p.dismiss();
-            if (!markMode) {
-                toggleMarkMode();
-            } else {
-                toast("标记模式已开启，点击要隐藏的元素");
-            }
-        }));
-        p.body.addView(BrowserUi.rowAction(this, "标记的广告",
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_target, "标记广告元素",
+                "点选页面元素后隐藏", null, null, v -> {
+                    p.dismiss();
+                    if (!markMode) {
+                        toggleMarkMode();
+                    } else {
+                        toast("标记模式已开启，点击要隐藏的元素");
+                    }
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_menu, "标记的广告",
                 "查看 / 删除所有站点已标记的广告元素",
                 AdBlocker.totalRuleCount(this) + " 条", BrowserUi.blue(this), v -> {
-                    p.dismiss();
-                    showAdRulesManager();
+                    openChild(this::showMenu, this::showAdRulesManager);
                 }));
-        p.body.addView(BrowserUi.rowAction(this, "广告拦截与标记",
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_shield, "广告拦截与标记",
                 "拦截广告域名，标记页面上的广告块",
                 AdBlocker.enabled(this) ? "已开启" : "已关闭",
                 BrowserUi.blue(this), v -> {
-                    p.dismiss();
-                    showAdPanel();
+                    openChild(this::showMenu, this::showAdPanel);
                 }));
 
         // ---- 工具 ----
         menuSection(p, "工具");
-        p.body.addView(BrowserUi.row(this, "扩展与油猴脚本",
-                store.enabledScriptCount() + " 个脚本启用中", v -> {
-                    p.dismiss();
-                    showScriptsPanel();
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_scripts, "扩展与油猴脚本",
+                "增强网页功能", store.enabledScriptCount() + " 个脚本启用中",
+                null, v -> {
+                    openChild(this::showMenu, this::showScriptsPanel);
                 }));
-        p.body.addView(BrowserUi.row(this, "WebDAV 同步",
-                store.davUrl().isEmpty() ? "未配置" : store.davUrl(), v -> {
-                    p.dismiss();
-                    showWebDavPanel();
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_cloud_up, "WebDAV 同步",
+                "书签与设置云备份",
+                store.davUrl().isEmpty() ? "未配置" : store.davUrl(),
+                store.davUrl().isEmpty() ? null : BrowserUi.blue(this), v -> {
+                    openChild(this::showMenu, this::showWebDavPanel);
                 }));
-        p.body.addView(BrowserUi.row(this, "分享本页", null, v -> {
-            p.dismiss();
-            sharePage();
-        }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_share, "分享本页",
+                null, null, null, v -> {
+                    p.dismiss();
+                    sharePage();
+                }));
 
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        // 菜单是根面板，右下角是"关闭"而不是"返回"
+        p.addAction("关闭", BrowserUi.secondary(this), v -> {
+            panelStack.clear();
+            p.dismiss();
+        });
+
+        // 菜单页标题加大，层级高于选项文字
+        p.root.removeViewAt(0);
+        TextView menuTitle = BrowserUi.text(this, "菜单", 20, BrowserUi.primary(this), true);
+        menuTitle.setPadding(0, 0, 0, BrowserUi.dp(this, 8));
+        p.root.addView(menuTitle, 0);
+
+        p.show();
+    }
+
+    /** 主页子页：设为主页 / 自定义主页 / 恢复内置。 */
+    private void showHomePagePanel() {
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "主页");
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_home, "设为主页",
+                isHome() ? "当前在内置主页，先打开网页再设" : currentUrl, null, null, v -> {
+                    if (isHome()) {
+                        toast("请先打开网页");
+                        return;
+                    }
+                    store.setHomeUrl(currentUrl);
+                    toast("已设为默认主页");
+                    p.dismiss();
+                    showMenu();
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        String home = store.homeUrl();
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_globe, "自定义主页",
+                "启动与点主页按钮时打开此网址",
+                home.isEmpty() ? "未设置" : home,
+                home.isEmpty() ? null : BrowserUi.blue(this), v -> {
+                    p.dismiss();
+                    showCustomHomePanel();
+                }));
+        if (!home.isEmpty()) {
+            p.body.addView(BrowserUi.divider(this));
+            p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_restore_page,
+                    "恢复内置主页", "清除自定义主页地址", "恢复",
+                    BrowserUi.secondary(this), v -> {
+                        store.setHomeUrl("");
+                        toast("已恢复内置主页");
+                        p.dismiss();
+                        showMenu();
+                    }));
+        }
+        p.addBackAction(this);
+        p.show();
+    }
+
+    /** 自定义主页输入面板。 */
+    private void showCustomHomePanel() {
+        BrowserUi.Panel p = BrowserUi.panel(this, "自定义主页");
+        final EditText url = davField("输入网址，留空恢复内置主页", store.homeUrl(), false);
+        p.body.addView(url);
+        p.body.addView(BrowserUi.sectionLabel(this,
+                "保存后启动浏览器和点主页按钮都会打开这个地址；清空则恢复内置主页"));
+        p.addAction("保存", BrowserUi.blue(this), v -> {
+            store.setHomeUrl(url.getText().toString().trim());
+            toast(store.homeUrl().isEmpty() ? "已恢复内置主页" : "自定义主页已保存");
+            p.dismiss();
+            showMenu();
+        });
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4036,7 +4345,7 @@ public class BrowserActivity extends BaseActivity {
                 "顶栏只保留网页地址栏，前进/后退/刷新可长按底栏按钮添加；"
                         + "也可从屏幕左缘右滑返回、右缘左滑前进。"
                         + "顶栏和底栏都隐藏后，点屏幕底部小横条或按返回键恢复"));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4102,7 +4411,7 @@ public class BrowserActivity extends BaseActivity {
         p.body.addView(BrowserUi.sectionLabel(this,
                 "Android WebView 不支持 Chrome 扩展，这里运行的是油猴脚本"
                         + "（GM_addStyle / GM_setValue / GM_xmlhttpRequest 等常用接口）"));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4140,7 +4449,7 @@ public class BrowserActivity extends BaseActivity {
             toast("脚本已删除");
             showScriptsPanel();
         }));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4178,7 +4487,7 @@ public class BrowserActivity extends BaseActivity {
             p.dismiss();
             davDownload();
         });
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4304,27 +4613,378 @@ public class BrowserActivity extends BaseActivity {
 
     // ---------------- 画中画 / 小窗 ----------------
 
-    private TextView buildPipButton() {
-        TextView pip = BrowserUi.text(this, "小窗", 12f, Color.WHITE, true);
-        pip.setGravity(Gravity.CENTER);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0x66000000);
-        bg.setCornerRadius(BrowserUi.dp(this, 18));
-        pip.setBackground(bg);
-        int ph = BrowserUi.dp(this, 14);
-        int pv = BrowserUi.dp(this, 7);
-        pip.setPadding(ph, pv, ph, pv);
-        pip.setOnClickListener(v -> enterPipMode());
-        return pip;
+    /** 全屏视频顶部工具条：返回、小窗、下载、横竖屏，统一图标按钮、统一水平线。 */
+    private View buildVideoToolbar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        int size = BrowserUi.dp(this, 40);
+        int pad = BrowserUi.dp(this, 9);
+
+        ImageButton back = videoToolButton(R.drawable.lb_ic_back, "退出全屏", v -> {
+            if (customViewCallback != null) {
+                customViewCallback.onCustomViewHidden();
+            }
+        });
+        bar.addView(back, new LinearLayout.LayoutParams(size, size));
+
+        // 「小窗」文字改成图标，与返回箭头同一行
+        ImageButton pip = videoToolButton(R.drawable.lb_ic_pip, "小窗播放", v -> enterPipMode());
+        bar.addView(pip, new LinearLayout.LayoutParams(size, size));
+
+        ImageButton download = videoToolButton(R.drawable.lb_ic_download, "下载当前视频", v -> {
+            downloadCurrentVideo();
+        });
+        bar.addView(download, new LinearLayout.LayoutParams(size, size));
+
+        ImageButton rotate = videoToolButton(R.drawable.lb_ic_rotate, "横竖屏切换", v -> {
+            toggleVideoOrientation();
+        });
+        bar.addView(rotate, new LinearLayout.LayoutParams(size, size));
+
+        return bar;
     }
 
-    private FrameLayout.LayoutParams buildPipLayoutParams() {
+    private ImageButton videoToolButton(int icon, String desc, View.OnClickListener click) {
+        ImageButton b = new ImageButton(this);
+        b.setBackgroundResource(R.drawable.lb_bg_video_tool);
+        b.setImageResource(icon);
+        b.setImageTintList(ColorStateList.valueOf(Color.WHITE));
+        int pad = BrowserUi.dp(this, 9);
+        b.setPadding(pad, pad, pad, pad);
+        b.setContentDescription(desc);
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    private FrameLayout.LayoutParams buildVideoToolbarParams() {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.TOP | Gravity.END;
-        lp.topMargin = BrowserUi.dp(this, 28);
-        lp.rightMargin = BrowserUi.dp(this, 16);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.topMargin = BrowserUi.dp(this, 18);
+        lp.leftMargin = BrowserUi.dp(this, 10);
         return lp;
+    }
+
+    private FrameLayout.LayoutParams buildVideoHintParams() {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER;
+        return lp;
+    }
+
+    // ---------------- 全屏视频：亮度 / 音量手势 ----------------
+
+    /** 左半屏上下滑调亮度，右半屏上下滑调音量；轻点透传给视频播放器。 */
+    private final class VideoGestureLayer extends View {
+        private float downX;
+        private float downY;
+        private boolean adjusting;
+        private boolean brightnessMode;
+        private float startValue;
+        /** 横向滑动快进快退：按下手时查询视频当前位置/时长。 */
+        private boolean seeking;
+        private boolean videoTimeReady;
+        private double seekStartTime;
+        private double seekDuration;
+        private long lastSeekApplyAt;
+        private final ViewConfiguration cfg = ViewConfiguration.get(BrowserActivity.this);
+
+        VideoGestureLayer(Context c) {
+            super(c);
+            setClickable(true);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (!fullscreenShowing) {
+                return false;
+            }
+            int h = Math.max(1, getHeight());
+            float x = ev.getX();
+            float y = ev.getY();
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = x;
+                    downY = y;
+                    adjusting = false;
+                    seeking = false;
+                    videoTimeReady = false;
+                    queryVideoTime();
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = x - downX;
+                    float dy = y - downY;
+                    if (!adjusting && !seeking) {
+                        // 明显横向滑动＝快进快退（WebView 自带播放器不响应拖动，自己做）
+                        if (Math.abs(dx) > cfg.getScaledTouchSlop()
+                                && Math.abs(dx) > Math.abs(dy)) {
+                            if (!videoTimeReady) {
+                                return false;
+                            }
+                            seeking = true;
+                            return true;
+                        }
+                        if (Math.abs(dy) < cfg.getScaledTouchSlop()) {
+                            return true;
+                        }
+                        adjusting = true;
+                        brightnessMode = downX < getWidth() / 2f;
+                        startValue = brightnessMode ? currentBrightness() : videoVolume;
+                    }
+                    if (seeking) {
+                        applySeekGesture(dx);
+                        return true;
+                    }
+                    // 上滑增大，整屏高度对应满量程
+                    float delta = -dy / h;
+                    if (brightnessMode) {
+                        float v = Math.max(0.01f, Math.min(1f, startValue + delta));
+                        videoBrightness = v;
+                        applyBrightness(v);
+                        showVideoHint("亮度 " + Math.round(v * 100) + "%");
+                    } else {
+                        int v = Math.round(startValue + delta * videoVolumeMax);
+                        v = Math.max(0, Math.min(videoVolumeMax, v));
+                        setVolume(v);
+                        showVideoHint("音量 " + (videoVolumeMax == 0 ? 0
+                                : Math.round(v * 100f / videoVolumeMax)) + "%");
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    if (seeking) {
+                        applySeekGesture(x - downX);
+                        seeking = false;
+                        hideVideoHintDelayed();
+                        return true;
+                    }
+                    if (!adjusting) {
+                        // 当成点击：透传给下面的视频 view 播放/暂停
+                        performVideoClick(x, y);
+                    }
+                    adjusting = false;
+                    hideVideoHintDelayed();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    adjusting = false;
+                    seeking = false;
+                    hideVideoHintDelayed();
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        /** 横向位移映射到快进/快退秒数，滑动中节流实时拖动，显示提示。 */
+        private void applySeekGesture(float dx) {
+            double range = seekDuration > 0 ? Math.min(300, Math.max(15, seekDuration / 8.0)) : 90;
+            double target = seekStartTime + dx / Math.max(1, getWidth()) * range;
+            if (target < 0) {
+                target = 0;
+            }
+            if (seekDuration > 0 && target > seekDuration) {
+                target = seekDuration;
+            }
+            double offset = target - seekStartTime;
+            showVideoHint(Math.abs(offset) < 1 ? "快进 1 秒"
+                    : (offset > 0 ? "快进 " + Math.round(offset) + " 秒"
+                       : "快退 " + Math.round(-offset) + " 秒"));
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - lastSeekApplyAt > 300) {
+                lastSeekApplyAt = now;
+                seekVideoTo(target);
+            }
+        }
+    }
+
+    private void showVideoHint(String text) {
+        if (videoGestureHint == null) {
+            return;
+        }
+        videoGestureHint.setText(text);
+        videoGestureHint.setVisibility(View.VISIBLE);
+    }
+
+    private void hideVideoHintDelayed() {
+        if (videoGestureHint == null) {
+            return;
+        }
+        videoGestureHint.removeCallbacks(hideHintTask);
+        videoGestureHint.postDelayed(hideHintTask, 900);
+    }
+
+    private final Runnable hideHintTask = () -> {
+        if (videoGestureHint != null) {
+            videoGestureHint.setVisibility(View.GONE);
+        }
+    };
+
+    /** 按下手时查询当前视频的 位置:时长，用于快进快退计算。 */
+    private void queryVideoTime() {
+        if (web == null) {
+            return;
+        }
+        web.evaluateJavascript(
+                "(function(){try{var b=null,v=document.querySelectorAll('video');"
+                        + "for(var i=0;i<v.length;i++){if(v[i].duration>0"
+                        + "&&(!b||v[i].duration>b.duration)){b=v[i];}}"
+                        + "return b?(b.currentTime+':'+b.duration):':';}catch(e){return ':';}})()",
+                value -> {
+                    if (value == null) {
+                        return;
+                    }
+                    String s = value.replace("\"", "").trim();
+                    int c = s.indexOf(':');
+                    if (c <= 0) {
+                        return;
+                    }
+                    try {
+                        double cur = Double.parseDouble(s.substring(0, c));
+                        double dur = Double.parseDouble(s.substring(c + 1));
+                        videoGestureSeekBase(cur, dur);
+                    } catch (Exception ignored) {
+                    }
+                });
+    }
+
+    /** 主线程回调：记录快进快退基准。 */
+    private void videoGestureSeekBase(double cur, double dur) {
+        if (videoGestureLayer != null) {
+            videoGestureLayer.seekStartTime = cur;
+            videoGestureLayer.seekDuration = dur;
+            videoGestureLayer.videoTimeReady = true;
+        }
+    }
+
+    /** 通过 JS 拖动网页视频进度。 */
+    private void seekVideoTo(double sec) {
+        if (web == null) {
+            return;
+        }
+        String js = "(function(){try{var b=null,v=document.querySelectorAll('video');"
+                + "for(var i=0;i<v.length;i++){if(v[i].duration>0"
+                + "&&(!b||v[i].duration>b.duration)){b=v[i];}}"
+                + "if(b){b.currentTime=" + String.format(java.util.Locale.US, "%.2f", sec) + ";}}"
+                + "catch(e){}})()";
+        web.evaluateJavascript(js, null);
+    }
+
+    private void performVideoClick(float x, float y) {        if (fullscreen == null || fullscreen.getChildCount() == 0) {
+            return;
+        }
+        // 第 0 个 child 是 WebView 的 custom view，把点击透传给它
+        View video = fullscreen.getChildAt(0);
+        long now = android.os.SystemClock.uptimeMillis();
+        MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0);
+        MotionEvent up = MotionEvent.obtain(now, now, MotionEvent.ACTION_UP, x, y, 0);
+        video.dispatchTouchEvent(down);
+        video.dispatchTouchEvent(up);
+        down.recycle();
+        up.recycle();
+    }
+
+    private AudioManager videoAudio() {
+        return (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+    }
+
+    private float currentBrightness() {
+        if (videoBrightness > 0) {
+            return videoBrightness;
+        }
+        try {
+            float sys = android.provider.Settings.System.getFloat(getContentResolver(),
+                    android.provider.Settings.System.SCREEN_BRIGHTNESS, 0.5f);
+            return Math.max(0.01f, Math.min(1f, sys));
+        } catch (Exception e) {
+            return 0.5f;
+        }
+    }
+
+    private void applyBrightness(float value) {
+        try {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.screenBrightness = value;
+            getWindow().setAttributes(lp);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void rememberVideoBrightnessAndVolume() {
+        try {
+            savedScreenBrightness = getWindow().getAttributes().screenBrightness;
+        } catch (Exception e) {
+            savedScreenBrightness = -1;
+        }
+        videoBrightness = -1f;
+        AudioManager am = videoAudio();
+        if (am != null) {
+            videoVolumeMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            videoVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+        }
+    }
+
+    private void restoreVideoBrightness() {
+        try {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.screenBrightness = savedScreenBrightness;
+            getWindow().setAttributes(lp);
+        } catch (Exception ignored) {
+        }
+        videoBrightness = -1f;
+    }
+
+    private void setVolume(int value) {
+        AudioManager am = videoAudio();
+        if (am != null) {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
+            videoVolume = value;
+        }
+    }
+
+    /** 下载当前播放的视频：优先用已解密的 HLS，其次按探测到的媒体类型下载。 */
+    private void downloadCurrentVideo() {
+        List<MediaSniffer.Item> items = sniffer == null ? null : sniffer.items();
+        if (items == null || items.isEmpty()) {
+            toast("暂未探测到视频，请先播放一会儿再试");
+            return;
+        }
+        MediaSniffer.Item picked = null;
+        for (MediaSniffer.Item it : items) {
+            if (!it.downloadable()) {
+                continue;
+            }
+            if (picked == null || "hls".equals(it.kind)) {
+                picked = it;
+            }
+            if ("hls".equals(it.kind)) {
+                break;
+            }
+        }
+        if (picked == null) {
+            toast("当前视频是分片流，暂不支持直接下载");
+            return;
+        }
+        if (picked.playlist != null) {
+            confirmHlsText(picked);
+        } else if ("hls".equals(picked.kind)) {
+            confirmHls(picked);
+        } else {
+            handleDownload(picked.url, null, -1, picked.name());
+        }
+    }
+
+    /** 横竖屏切换：在强制横屏 / 强制竖屏之间切换。 */
+    private void toggleVideoOrientation() {
+        int cur = getRequestedOrientation();
+        if (cur == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                || cur == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            toast("已切换为竖屏");
+        } else {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            toast("已切换为横屏");
+        }
     }
 
     private void enterPipMode() {
@@ -4573,7 +5233,7 @@ public class BrowserActivity extends BaseActivity {
             p.dismiss();
             toast("字体大小已恢复 100%");
         });
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4603,7 +5263,7 @@ public class BrowserActivity extends BaseActivity {
                     }));
             p.body.addView(BrowserUi.divider(this));
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4624,7 +5284,7 @@ public class BrowserActivity extends BaseActivity {
                     }));
             p.body.addView(BrowserUi.divider(this));
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4646,7 +5306,7 @@ public class BrowserActivity extends BaseActivity {
                     }));
             p.body.addView(BrowserUi.divider(this));
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -4665,6 +5325,198 @@ public class BrowserActivity extends BaseActivity {
         } catch (Exception e) {
             toast("没有可分享的应用");
         }
+    }
+
+    /** 保存网页：用 WebView 存档把当前页面离线保存为单个 MHTML 文件。 */
+    private void saveWebArchive() {
+        if (web == null || isHome()) {
+            toast("请先打开网页");
+            return;
+        }
+        Downloader.savePageArchive(this, web, currentUrl, currentTitle);
+    }
+
+    // ---------------- 保存网页记录 ----------------
+
+    private String savedPagesHint() {
+        int n = SavedPages.list(this).size();
+        return n == 0 ? "暂无快照" : n + " 个离线快照";
+    }
+
+    private String savedAgo(long time) {
+        if (time <= 0) {
+            return "时间未知";
+        }
+        long diff = System.currentTimeMillis() - time;
+        if (diff < 60_000L) {
+            return "刚刚";
+        }
+        if (diff < 3_600_000L) {
+            return (diff / 60_000L) + " 分钟前";
+        }
+        if (diff < 86_400_000L) {
+            return (diff / 3_600_000L) + " 小时前";
+        }
+        return new SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(new Date(time));
+    }
+
+    private String archiveSizeText(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024 * 1024) {
+            return String.format(Locale.CHINA, "%.0f KB", bytes / 1024f);
+        }
+        return String.format(Locale.CHINA, "%.1f MB", bytes / 1048576f);
+    }
+
+    /** 保存网页记录：列出所有离线快照。 */
+    private void showSavedPagesPanel() {
+        List<SavedPages.Entry> list = SavedPages.list(this);
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "保存网页记录");
+        if (list.isEmpty()) {
+            p.body.addView(BrowserUi.sectionLabel(this,
+                    "还没有快照。打开网页后，菜单 → 下载 → 保存网页 即可离线存一份。"));
+        } else {
+            p.body.addView(BrowserUi.sectionLabel(this,
+                    "共 " + list.size() + " 个快照，点开可打开 / 复制 / 分享 / 编辑 / 另存"));
+            for (final SavedPages.Entry e : list) {
+                p.body.addView(BrowserUi.row(this, e.title,
+                        savedAgo(e.time) + " · " + archiveSizeText(e.file.length()), v -> {
+                            p.dismiss();
+                            showSavedPageActions(e);
+                        }));
+                p.body.addView(BrowserUi.divider(this));
+            }
+        }
+        p.addBackAction(this);
+        p.show();
+    }
+
+    /** 单个快照的操作面板。 */
+    private void showSavedPageActions(final SavedPages.Entry e) {
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "网页快照");
+        p.body.addView(BrowserUi.sectionLabel(this, e.title));
+        p.body.addView(BrowserUi.row(this, "打开快照",
+                e.url.isEmpty() ? "离线存档" : e.url, v -> {
+                    p.dismiss();
+                    openSavedPage(e);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "复制链接",
+                "把原网页网址复制到剪贴板", v -> {
+                    p.dismiss();
+                    if (e.url.isEmpty()) {
+                        toast("这条快照没有记录网址");
+                        return;
+                    }
+                    copyLink(e.url);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "分享", "把 .mht 文件发给其它应用", v -> {
+            p.dismiss();
+            shareSavedPage(e);
+        }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "编辑标题", "只改记录里的显示名称", v -> {
+            p.dismiss();
+            renameSavedPage(e);
+        }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "另存到下载",
+                "复制一份到 Download/" + Downloader.downloadDirName(), v -> {
+                    p.dismiss();
+                    Downloader.exportSavedPage(this, e.file, safeArchiveName(e.title));
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.row(this, "删除", "同时删除快照文件", v -> {
+            p.dismiss();
+            SavedPages.remove(this, e.id);
+            toast("已删除该快照");
+            showSavedPagesPanel();
+        }));
+        p.addAction("返回", BrowserUi.secondary(this), v -> {
+            p.dismiss();
+            showSavedPagesPanel();
+        });
+        p.show();
+    }
+
+    private String safeArchiveName(String title) {
+        String base = title == null ? "" : title.trim();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < base.length() && sb.length() < 60; i++) {
+            char ch = base.charAt(i);
+            if ("\\/:*?\"<>|".indexOf(ch) >= 0 || ch == '\n' || ch == '\r') {
+                continue;
+            }
+            sb.append(ch);
+        }
+        String name = sb.toString().trim();
+        if (name.isEmpty()) {
+            name = "网页_" + System.currentTimeMillis();
+        }
+        String lower = name.toLowerCase();
+        for (String ext : new String[]{".shtml", ".html", ".htm", ".php", ".aspx", ".asp", ".jsp", ".mht"}) {
+            if (lower.endsWith(ext)) {
+                name = name.substring(0, name.length() - ext.length()).trim();
+                break;
+            }
+        }
+        if (name.isEmpty()) {
+            name = "网页_" + System.currentTimeMillis();
+        }
+        return name + ".mht";
+    }
+
+    private void openSavedPage(SavedPages.Entry e) {
+        if (web == null) {
+            return;
+        }
+        try {
+            web.loadUrl("file://" + e.file.getAbsolutePath());
+            toast("已打开快照：" + e.title);
+        } catch (Exception ex) {
+            toast("打开失败：" + ex.getMessage());
+        }
+    }
+
+    private void shareSavedPage(SavedPages.Entry e) {
+        try {
+            Uri uri = androidx.core.content.FileProvider.getUriForFile(
+                    this, getPackageName() + ".fileprovider", e.file);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("multipart/related");
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            send.putExtra(Intent.EXTRA_SUBJECT, e.title);
+            if (!e.url.isEmpty()) {
+                send.putExtra(Intent.EXTRA_TEXT, e.url);
+            }
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(send, "分享快照"));
+        } catch (Exception ex) {
+            toast("分享失败：" + ex.getMessage());
+        }
+    }
+
+    private void renameSavedPage(final SavedPages.Entry e) {
+        BrowserUi.Panel p = BrowserUi.panel(this, "编辑标题");
+        p.body.addView(BrowserUi.sectionLabel(this, "只改记录里的显示名称，快照内容不变"));
+        final EditText input = davField("快照标题", e.title, false);
+        p.body.addView(input);
+        p.addAction("取消", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addAction("保存", BrowserUi.blue(this), v -> {
+            String name = input.getText().toString().trim();
+            if (name.isEmpty()) {
+                toast("标题不能为空");
+                return;
+            }
+            SavedPages.rename(this, e.id, name);
+            p.dismiss();
+            toast("标题已更新");
+            showSavedPagesPanel();
+        });
+        p.show();
     }
 
     /** 网页触发下载：按设置交给内置下载或系统下载器，未设置时让用户选择。 */
@@ -5020,7 +5872,7 @@ public class BrowserActivity extends BaseActivity {
                     }));
             p.body.addView(BrowserUi.divider(this));
         }
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -5408,7 +6260,7 @@ public class BrowserActivity extends BaseActivity {
             p.dismiss();
             deleteDownload(it);
         }));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -5607,7 +6459,7 @@ public class BrowserActivity extends BaseActivity {
         }
         p.body.addView(BrowserUi.sectionLabel(this,
                 "结果来自当前网页的网络请求与 video 元素；网页本地解密的 HLS 已自动捕获"));
-        p.addAction("关闭", BrowserUi.secondary(this), v -> p.dismiss());
+        p.addBackAction(this);
         p.show();
     }
 
@@ -5802,6 +6654,12 @@ public class BrowserActivity extends BaseActivity {
             main.post(() -> showHomeAddBookmarkPanel());
         }
 
+        /** 主页提示条「不再提醒」：持久化隐藏，后续加载不再显示。 */
+        @JavascriptInterface
+        public void pinTipDismiss() {
+            main.post(() -> store.setHomeTipBarHidden(true));
+        }
+
         @JavascriptInterface
         public void open(final String url) {
             main.post(() -> navigate(url));
@@ -5815,6 +6673,12 @@ public class BrowserActivity extends BaseActivity {
         @JavascriptInterface
         public void scroll(final float y, final float delta) {
             main.post(() -> onPageScroll(y, delta));
+        }
+
+        /** 兼容旧缓存页面：显隐现在完全由视频全屏状态驱动，普通播放不再隐藏胶囊。 */
+        @JavascriptInterface
+        public void videoState(final boolean playing) {
+            // no-op
         }
 
         @JavascriptInterface

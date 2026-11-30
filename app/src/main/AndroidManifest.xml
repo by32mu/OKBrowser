@@ -36,6 +36,17 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
+
+        <!-- 分享已保存的网页快照：把私有目录里的 .mht 授权给其它应用临时读取 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/lb_file_paths" />
+        </provider>
     </application>
 
 </manifest>

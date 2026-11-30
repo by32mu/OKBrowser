@@ -89,6 +89,56 @@ public final class BrowserUi {
         return t;
     }
 
+    /** 设置页风格行：左侧圆形图标 + 标题/副标题 + 右侧状态文字与箭头。 */
+    public static LinearLayout rowIcon(Context c, int iconRes, String title, String subtitle,
+            String value, Integer valueColor, View.OnClickListener click) {
+        LinearLayout row = new LinearLayout(c);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        if (click != null) {
+            row.setClickable(true);
+            row.setOnClickListener(click);
+        }
+        int py = dp(c, 12);
+        row.setPadding(0, py, 0, py);
+
+        // 左侧圆形图标底
+        android.widget.FrameLayout badge = new android.widget.FrameLayout(c);
+        badge.setBackground(surface(c).getDrawable(R.drawable.lb_bg_circle));
+        int bs = dp(c, 32);
+        android.widget.ImageView iv = new android.widget.ImageView(c);
+        iv.setImageResource(iconRes);
+        iv.setColorFilter(icon(c));
+        badge.addView(iv, new android.widget.FrameLayout.LayoutParams(
+                dp(c, 18), dp(c, 18), Gravity.CENTER));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(bs, bs);
+        blp.rightMargin = dp(c, 12);
+        row.addView(badge, blp);
+
+        // 标题 + 副标题
+        LinearLayout left = new LinearLayout(c);
+        left.setOrientation(LinearLayout.VERTICAL);
+        left.addView(text(c, title, 15, primary(c), true));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = text(c, subtitle, 11.5f, secondary(c), false);
+            sub.setPadding(0, dp(c, 2), 0, 0);
+            left.addView(sub, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        row.addView(left, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // 右侧状态文字 + 箭头
+        if (value != null && !value.isEmpty()) {
+            TextView v = text(c, value, 12, valueColor == null ? secondary(c) : valueColor, false);
+            v.setPadding(0, 0, dp(c, 6), 0);
+            row.addView(v, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        row.addView(text(c, "›", 16, secondary(c), false));
+        return row;
+    }
+
     /** 弹窗标题。 */
     public static TextView panelTitle(Context c, String s) {
         TextView t = text(c, s, 17, primary(c), true);
@@ -193,6 +243,17 @@ public final class BrowserUi {
         return b;
     }
 
+    /** 返回键/返回手势统一钩子：返回 true 表示已处理（如回到上一层面板）。 */
+    public static java.util.function.Supplier<Boolean> backHook;
+
+    /** 当前显示中的面板（同一时刻只显示一个）。 */
+    private static Panel activePanel;
+
+    /** 取当前显示中的面板；未显示返回 null。 */
+    public static Panel activePanel() {
+        return activePanel != null && activePanel.dialog.isShowing() ? activePanel : null;
+    }
+
     /** 液态玻璃弹窗：圆角面板 + 标题 + 内容区 + 底部按钮区。 */
     public static final class Panel {
         public final Dialog dialog;
@@ -205,6 +266,15 @@ public final class BrowserUi {
             this.fixedHeight = fixedHeight;
             dialog = new Dialog(c, R.style.LbDialogGlass);
             dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            // 返回手势统一走 backHook，由调用方决定回上一层或默认关闭
+            dialog.setOnKeyListener((d, keyCode, event) -> {
+                if (keyCode == android.view.KeyEvent.KEYCODE_BACK
+                        && event.getAction() == android.view.KeyEvent.ACTION_UP
+                        && backHook != null) {
+                    return Boolean.TRUE.equals(backHook.get());
+                }
+                return false;
+            });
 
             root = new LinearLayout(c);
             root.setOrientation(LinearLayout.VERTICAL);
@@ -260,7 +330,23 @@ public final class BrowserUi {
             return this;
         }
 
+        /** 底部"返回"按钮：优先回上一层面板（backHook），无层级时直接关闭。 */
+        public Panel addBackAction(Context c) {
+            TextView b = pill(c, "返回", secondary(c), v -> {
+                if (backHook != null && Boolean.TRUE.equals(backHook.get())) {
+                    return;
+                }
+                dismiss();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(c, 8);
+            actions.addView(b, lp);
+            return this;
+        }
+
         public Panel show() {
+            activePanel = this;
             dialog.setContentView(root);
             dialog.show();
             Window w = dialog.getWindow();

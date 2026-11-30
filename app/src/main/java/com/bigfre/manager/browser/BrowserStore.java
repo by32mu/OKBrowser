@@ -17,6 +17,7 @@ public class BrowserStore {
     private static final String KEY_HISTORY = "lb_history";
     private static final String KEY_UA_MODE = "lb_ua_mode";
     private static final String KEY_UA_ALLOW = "lb_ua_allow_";
+    private static final String KEY_UA_CUSTOM = "lb_ua_custom";
     private static final String KEY_AUTO_HIDE = "lb_auto_hide";
     private static final String KEY_HIDE_TOP = "lb_hide_top";
     private static final String KEY_HIDE_BOTTOM = "lb_hide_bottom";
@@ -31,7 +32,7 @@ public class BrowserStore {
     private static final String KEY_ADDRESS_MODE = "lb_address_mode";
     private static final String KEY_FONT_SIZE = "lb_font_size";
     private static final String KEY_CLIP_TIP = "lb_clip_tip";
-
+    private static final String KEY_TIP_BAR_HIDDEN = "lb_home_tipbar_hidden";
     /** 地址栏显示内容：网址 / 网页名称。 */
     public static final String ADDRESS_URL = "url";
     public static final String ADDRESS_TITLE = "title";
@@ -54,8 +55,8 @@ public class BrowserStore {
     private static final String KEY_TOP_ACTIONS = "lb_top_actions_v3";
     private static final String KEY_TOP_PER_SIDE = "lb_top_per_side";
     private static final String[] DOCK_DEFAULTS = {
-            "back", "incognito", "ua", "downloads", "forward",
-            "menu", "video", "home"
+            "back", "incognito", "ua", "home", "fullscreen", "forward",
+            "menu", "downloads"
     };
     /** 顶栏槽位：0~2 在网页框左侧，3~5 在右侧；左上角第一个默认新建标签页。 */
     private static final String[] TOP_DEFAULTS = {
@@ -265,10 +266,11 @@ public class BrowserStore {
         prefs.edit().remove(KEY_HISTORY).apply();
     }
 
-    /** 网页模式：手机 / 电脑 / Win Chrome。 */
+    /** 网页模式：手机 / 电脑 / Win Chrome / 自定义。 */
     public static final String UA_MOBILE = "mobile";
     public static final String UA_DESKTOP = "desktop";
     public static final String UA_WIN_CHROME = "winchrome";
+    public static final String UA_CUSTOM = "custom";
 
     public String uaMode() {
         String mode = prefs.getString(KEY_UA_MODE, UA_MOBILE);
@@ -290,6 +292,16 @@ public class BrowserStore {
         prefs.edit().putBoolean(KEY_UA_ALLOW + mode, on).apply();
     }
 
+    /** 自定义浏览器标识字符串，空串表示未设置（不参与循环）。 */
+    public String customUa() {
+        String v = prefs.getString(KEY_UA_CUSTOM, "");
+        return v == null ? "" : v;
+    }
+
+    public void setCustomUa(String ua) {
+        prefs.edit().putString(KEY_UA_CUSTOM, ua == null ? "" : ua).apply();
+    }
+
     public int uaAllowedCount() {
         int n = 0;
         if (uaAllowed(UA_MOBILE)) {
@@ -299,6 +311,9 @@ public class BrowserStore {
             n++;
         }
         if (uaAllowed(UA_WIN_CHROME)) {
+            n++;
+        }
+        if (uaAllowed(UA_CUSTOM)) {
             n++;
         }
         return n;
@@ -656,6 +671,15 @@ public class BrowserStore {
 
     public void setClipTip(boolean on) {
         prefs.edit().putBoolean(KEY_CLIP_TIP, on).apply();
+    }
+
+    /** 主页底部「长按底栏按钮」提示条是否已被「不再提醒」隐藏。 */
+    public boolean homeTipBarHidden() {
+        return prefs.getBoolean(KEY_TIP_BAR_HIDDEN, false);
+    }
+
+    public void setHomeTipBarHidden(boolean hidden) {
+        prefs.edit().putBoolean(KEY_TIP_BAR_HIDDEN, hidden).apply();
     }
 
     public String addressMode() {

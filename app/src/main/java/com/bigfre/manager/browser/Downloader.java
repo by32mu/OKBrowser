@@ -14,12 +14,14 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
 import android.widget.Toast;
 
 import androidx.core.app.NotificationCompat;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -453,6 +455,180 @@ public final class Downloader {
                 toastOnMain(app, "HLS 下载失败：" + messageOf(e));
             }
         });
+    }
+
+    /**
+     * 保存网页：把 WebView 当前页面存档为单个 MHTML 文件。
+     * 一份留在应用私有目录（供「保存网页记录」直接打开），一份复制到 Download/OKBrowser。
+     */
+    public static void savePageArchive(Context c, final android.webkit.WebView web,
+                                       String pageUrl, String title) {
+        final Context app = c.getApplicationContext();
+        final String name = pageFileName(title, pageUrl);
+        final String display = name.endsWith(".mht")
+                ? name.substring(0, name.length() - 4) : name;
+        final String id = String.valueOf(System.currentTimeMillis());
+        // saveWebArchive 只支持文件路径，先写缓存，成功后搬进私有快照库
+        final File tmp = new File(app.getCacheDir(), "save_" + id + ".mht");
+        MAIN.post(() -> web.saveWebArchive(tmp.getAbsolutePath(), false, path -> {
+            if (path == null || path.isEmpty()) {
+                toastOnMain(app, "保存失败：网页无法存档");
+                return;
+            }
+            POOL.execute(() -> {
+                File keep = SavedPages.fileOf(app, id);
+                if (!tmp.renameTo(keep)) {
+                    try {
+                        copyFile(tmp, keep);
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
+                    } catch (Exception e) {
+                        toastOnMain(app, "保存失败：" + messageOf(e));
+                        return;
+                    }
+                }
+                if (!keep.exists() || keep.length() == 0) {
+                    toastOnMain(app, "保存失败：网页无法存档");
+                    return;
+                }
+                SavedPages.add(app, id, display, pageUrl);
+                copyArchiveToDownloads(app, keep, name, false);
+            });
+        }));
+    }
+
+    /** 把已保存的快照另存一份到 Download/OKBrowser（保留私有副本）。 */
+    public static void exportSavedPage(final Context c, final File src, final String name) {
+        final Context app = c.getApplicationContext();
+        POOL.execute(() -> copyArchiveToDownloads(app, src, name, false));
+    }
+
+    private static void copyFile(File src, File dst) throws IOException {
+        try (InputStream in = new java.io.FileInputStream(src);
+             OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+    }
+
+    /** 把存档文件搬到系统可见的 Download/OKBrowser，并刷新媒体库。 */
+    private static void copyArchiveToDownloads(Context app, File src, String name, boolean deleteSrc) {
+        try {
+            if (!src.exists() || src.length() == 0) {
+                toastOnMain(app, "保存失败：网页无法存档");
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues cv = new ContentValues();
+                cv.put("_display_name", name);
+                cv.put("mime_type", "multipart/related");
+                cv.put("relative_path", Environment.DIRECTORY_DOWNLOADS + "/" + SUB_DIR);
+                cv.put("is_pending", 1);
+                Uri uri = app.getContentResolver().insert(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) {
+                    throw new IOException("无法创建保存文件");
+                }
+                try (InputStream in = new java.io.FileInputStream(src);
+                     OutputStream out = app.getContentResolver().openOutputStream(uri)) {
+                    if (out == null) {
+                        throw new IOException("无法写入保存文件");
+                    }
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                ContentValues done = new ContentValues();
+                done.put("is_pending", 0);
+                app.getContentResolver().update(uri, done, null, null);
+            } else {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS), SUB_DIR);
+                if (!dir.exists() && !dir.mkdirs()) {
+                    dir = new File(app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), SUB_DIR);
+                    dir.mkdirs();
+                }
+                File dst = new File(dir, name);
+                try (InputStream in = new java.io.FileInputStream(src);
+                     OutputStream out = new FileOutputStream(dst)) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                MediaScannerConnection.scanFile(app,
+                        new String[]{dst.getAbsolutePath()}, null, null);
+            }
+            if (deleteSrc) {
+                //noinspection ResultOfMethodCallIgnored
+                src.delete();
+            }
+            toastOnMain(app, "网页已保存：Download/" + SUB_DIR + "/" + name);
+        } catch (Exception e) {
+            toastOnMain(app, "保存失败：" + messageOf(e));
+        }
+    }
+
+    /** 网页存档文件名：优先标题，去掉非法字符，补 .mht 后缀。 */
+    private static String pageFileName(String title, String pageUrl) {
+        String base = title == null ? "" : title.trim();
+        // 页面没有 title 时 WebView 会拿 URL 当标题，这种不算有效标题
+        if (base.contains("://")) {
+            base = "";
+        }
+        if (base.isEmpty()) {
+            String u = pageUrl == null ? "" : pageUrl.trim();
+            String host = "";
+            int schemeEnd = u.indexOf("://");
+            if (schemeEnd > 0) {
+                String rest = u.substring(schemeEnd + 3);
+                int slash = rest.indexOf('/');
+                host = slash >= 0 ? rest.substring(0, slash) : rest;
+                u = slash >= 0 ? rest.substring(slash + 1) : "";
+            }
+            // 去掉端口，避免文件名里剩一串数字
+            int colon = host.indexOf(':');
+            if (colon > 0) {
+                host = host.substring(0, colon);
+            }
+            int cut = u.indexOf('?');
+            if (cut < 0) {
+                cut = u.indexOf('#');
+            }
+            if (cut >= 0) {
+                u = u.substring(0, cut);
+            }
+            // 路径分隔符换短横线，保留层级可读性
+            u = u.replace('/', '-').replace('\\', '-');
+            base = host.isEmpty() ? u : (u.isEmpty() ? host : host + "-" + u);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < base.length() && sb.length() < 60; i++) {
+            char ch = base.charAt(i);
+            if ("\\/:*?\"<>|".indexOf(ch) >= 0 || ch == '\n' || ch == '\r') {
+                continue;
+            }
+            sb.append(ch);
+        }
+        String name = sb.toString().trim();
+        // 去掉会和 .mht 重复的网页后缀
+        String lower = name.toLowerCase();
+        for (String ext : new String[]{".shtml", ".html", ".htm", ".php", ".aspx", ".asp", ".jsp"}) {
+            if (lower.endsWith(ext)) {
+                name = name.substring(0, name.length() - ext.length()).trim();
+                break;
+            }
+        }
+        if (name.isEmpty()) {
+            name = "网页_" + System.currentTimeMillis();
+        }
+        return name + ".mht";
     }
 
     // ---------------- HLS 实现 ----------------
