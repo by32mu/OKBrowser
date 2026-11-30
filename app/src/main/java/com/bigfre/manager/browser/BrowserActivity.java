@@ -160,6 +160,10 @@ public class BrowserActivity extends BaseActivity {
     private View clipTip;
     private String lastClipText = "";
 
+    /** 液态玻璃胶囊 toast（自绘，替代系统 Toast）。 */
+    private View liquidToast;
+    private final Runnable liquidToastTimeout = this::removeLiquidToast;
+
     private String currentUrl = "";
     private String currentTitle = "";
     private boolean markMode;
@@ -6598,6 +6602,7 @@ public class BrowserActivity extends BaseActivity {
         main.removeCallbacks(autoUploadTask);
         main.removeCallbacks(clipCheckTask);
         main.removeCallbacks(clipTipTimeout);
+        main.removeCallbacks(liquidToastTimeout);
         clearPageCache();
         if (web != null) {
             if (incognito) {
@@ -6612,8 +6617,61 @@ public class BrowserActivity extends BaseActivity {
         super.onDestroy();
     }
 
+    /** 液态玻璃胶囊 toast：所有提示统一自绘，不走系统 Toast。底部居中，淡入淡出。 */
     private void toast(String msg) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        if (isFinishing() || msg == null) {
+            return;
+        }
+        main.post(() -> {
+            removeLiquidToast();
+            ViewGroup content = findViewById(R.id.lbContent);
+            if (content == null) {
+                return;
+            }
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.HORIZONTAL);
+            box.setGravity(Gravity.CENTER_VERTICAL);
+            box.setBackground(BrowserUi.fieldBackground(this));
+            int ph = BrowserUi.dp(this, 15);
+            int pv = BrowserUi.dp(this, 9);
+            box.setPadding(ph, pv, ph, pv);
+
+            TextView label = BrowserUi.text(this, msg, 13f, BrowserUi.primary(this), false);
+            label.setMaxWidth(BrowserUi.dp(this, 300));
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            box.addView(label, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            // 底部居中，浮在底栏胶囊上方
+            int bottom = bottomHiddenNow() ? BrowserUi.dp(this, 28)
+                    : measuredDockHeight() + BrowserUi.dp(this, 18);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            lp.leftMargin = BrowserUi.dp(this, 12);
+            lp.rightMargin = BrowserUi.dp(this, 12);
+            lp.bottomMargin = bottom;
+            content.addView(box, lp);
+            liquidToast = box;
+            box.setAlpha(0f);
+            box.animate().alpha(1f).setDuration(180).start();
+            main.postDelayed(liquidToastTimeout, 2200);
+        });
+    }
+
+    private void removeLiquidToast() {
+        main.removeCallbacks(liquidToastTimeout);
+        if (liquidToast == null) {
+            return;
+        }
+        final View v = liquidToast;
+        liquidToast = null;
+        v.animate().alpha(0f).setDuration(160).withEndAction(() -> {
+            ViewParent parent = v.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(v);
+            }
+        }).start();
     }
 
     /** 网页脚本回调：媒体地址、点选元素、主页搜索。 */

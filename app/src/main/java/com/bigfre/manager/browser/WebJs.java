@@ -71,67 +71,6 @@ public final class WebJs {
               window.__lbMarkMode = false;
               var lbSeen = {};
 
-              // 视频播放时请求全屏，让 WebView 回调 onShowCustomView，
-              // 从而接管为我们的播放器（工具条 / 手势亮度音量 / 小窗 / 下载）。
-              // 但只接管"用户主动触发"的播放：用 navigator.userActivation.isActive
-              // 判断（点过屏幕后约 5 秒内为 true，页面自动播放不会设置它），
-              // 避免广告、预览小视频等自动播放被劫持成横屏全屏。
-              (function(){
-                function lbIsFullscreen(){
-                  try {
-                    return !!(document.fullscreenElement || document.webkitFullscreenElement
-                              || document.mozFullScreenElement);
-                  } catch (e) { return false; }
-                }
-                // 过滤广告/预览小视频：宽或高不足 160px 的不接管
-                function lbIsMainVideo(v){
-                  try {
-                    var w = Math.max(v.videoWidth || 0, v.clientWidth || 0);
-                    var h = Math.max(v.videoHeight || 0, v.clientHeight || 0);
-                    return w >= 160 && h >= 90;
-                  } catch (e) { return false; }
-                }
-                function lbEnterFullscreen(v){
-                  if (!v || lbIsFullscreen()) { return; }
-                  try {
-                    if (v.webkitRequestFullscreen) { v.webkitRequestFullscreen(); return; }
-                  } catch (e) {}
-                  try {
-                    if (v.requestFullscreen) { var p = v.requestFullscreen(); if (p && p.catch) p.catch(function(){}); return; }
-                  } catch (e) {}
-                }
-                function lbOnPlay(e){
-                  try {
-                    var v = e.target;
-                    if (!v || v.tagName !== 'VIDEO') { return; }
-                    var ua = null;
-                    try { ua = navigator.userActivation; } catch (e0) {}
-                    // 自动播放（无用户激活）不接管
-                    if (!(ua && ua.isActive)) { return; }
-                    if (!lbIsMainVideo(v)) { return; }
-                    lbEnterFullscreen(v);
-                  } catch (err) {}
-                }
-                function lbBindVideo(v){
-                  if (!v || v.__lbVideoBound || v.__lbNoAutoFullscreen) { return; }
-                  v.__lbVideoBound = true;
-                  // 在 play/playing 回调里同步请求全屏，保住用户手势上下文
-                  try { v.addEventListener('play', lbOnPlay, true); } catch (e) {}
-                  try { v.addEventListener('playing', lbOnPlay, true); } catch (e) {}
-                }
-                function lbScanVideo(){
-                  try {
-                    var vs = document.querySelectorAll('video');
-                    for (var i = 0; i < vs.length; i++) { lbBindVideo(vs[i]); }
-                  } catch (e) {}
-                }
-                // 捕获阶段监听，页面 stopPropagation 也拦不住；动态插入的 video 交给轮询补绑
-                try { document.addEventListener('play', lbOnPlay, true); } catch (e) {}
-                try { document.addEventListener('playing', lbOnPlay, true); } catch (e) {}
-                setInterval(lbScanVideo, 700);
-                lbScanVideo();
-              })();
-
               function lbKindOf(u){
                 var lower = u.toLowerCase();
                 if (lower.indexOf('blob:') === 0) { return 'blob'; }
