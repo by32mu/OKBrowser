@@ -109,6 +109,7 @@ public final class BrowserUi {
         android.widget.ImageView iv = new android.widget.ImageView(c);
         iv.setImageResource(iconRes);
         iv.setColorFilter(icon(c));
+        iv.setTag("lb_row_icon");
         badge.addView(iv, new android.widget.FrameLayout.LayoutParams(
                 dp(c, 18), dp(c, 18), Gravity.CENTER));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(bs, bs);
@@ -118,9 +119,12 @@ public final class BrowserUi {
         // 标题 + 副标题
         LinearLayout left = new LinearLayout(c);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.addView(text(c, title, 15, primary(c), true));
+        TextView titleView = text(c, title, 15, primary(c), true);
+        titleView.setTag("lb_row_title");
+        left.addView(titleView);
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView sub = text(c, subtitle, 11.5f, secondary(c), false);
+            sub.setTag("lb_row_subtitle");
             sub.setPadding(0, dp(c, 2), 0, 0);
             left.addView(sub, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -131,12 +135,27 @@ public final class BrowserUi {
         // 右侧状态文字 + 箭头
         if (value != null && !value.isEmpty()) {
             TextView v = text(c, value, 12, valueColor == null ? secondary(c) : valueColor, false);
+            v.setTag("lb_row_value");
             v.setPadding(0, 0, dp(c, 6), 0);
             row.addView(v, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
         row.addView(text(c, "›", 16, secondary(c), false));
         return row;
+    }
+
+    /** 递归查找带指定 tag 的子 View，供菜单开关原地刷新状态用。 */
+    public static View findByTag(View v, String tag) {
+        if (v == null) return null;
+        if (tag.equals(v.getTag())) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View r = findByTag(g.getChildAt(i), tag);
+                if (r != null) return r;
+            }
+        }
+        return null;
     }
 
     /** 弹窗标题。 */
@@ -261,6 +280,7 @@ public final class BrowserUi {
         public final LinearLayout body;
         public final LinearLayout actions;
         private final boolean fixedHeight;
+        private ScrollView scroll;
 
         Panel(Context c, String title, boolean fixedHeight) {
             this.fixedHeight = fixedHeight;
@@ -288,7 +308,7 @@ public final class BrowserUi {
             body = new LinearLayout(c);
             body.setOrientation(LinearLayout.VERTICAL);
             if (fixedHeight) {
-                ScrollView scroll = new ScrollView(c);
+                scroll = new ScrollView(c);
                 scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
                 scroll.addView(body, new ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -377,6 +397,18 @@ public final class BrowserUi {
         public void dismiss() {
             if (dialog.isShowing()) {
                 dialog.dismiss();
+            }
+        }
+
+        /** 当前滚动位置，供原地刷新后恢复，避免重开菜单跳回顶部。 */
+        public int scrollY() {
+            return scroll != null ? scroll.getScrollY() : 0;
+        }
+
+        /** 在下一帧恢复滚动位置（内容重新测量后再设才生效）。 */
+        public void restoreScrollY(final int y) {
+            if (scroll != null) {
+                scroll.post(() -> scroll.setScrollY(y));
             }
         }
     }

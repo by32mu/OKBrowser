@@ -859,6 +859,34 @@ public class BrowserActivity extends BaseActivity {
         return false;
     }
 
+    /** 原地更新菜单开关行的状态文字与颜色（不重建菜单，无闪烁）。 */
+    private void updateMenuRowStatus(View row, String value, Integer color) {
+        if (row == null) return;
+        View v = BrowserUi.findByTag(row, "lb_row_value");
+        if (v instanceof android.widget.TextView) {
+            android.widget.TextView tv = (android.widget.TextView) v;
+            tv.setText(value);
+            tv.setTextColor(color == null ? BrowserUi.secondary(this) : color);
+        }
+    }
+
+    /** 原地更新菜单行的图标与标题（收藏本页/取消收藏切换时用）。 */
+    private void updateMenuRowIconTitle(View row, int iconRes, String title, String subtitle) {
+        if (row == null) return;
+        View iv = BrowserUi.findByTag(row, "lb_row_icon");
+        if (iv instanceof android.widget.ImageView) {
+            ((android.widget.ImageView) iv).setImageResource(iconRes);
+        }
+        View tv = BrowserUi.findByTag(row, "lb_row_title");
+        if (tv instanceof android.widget.TextView) {
+            ((android.widget.TextView) tv).setText(title);
+        }
+        View sv = BrowserUi.findByTag(row, "lb_row_subtitle");
+        if (sv instanceof android.widget.TextView && subtitle != null) {
+            ((android.widget.TextView) sv).setText(subtitle);
+        }
+    }
+
     private void showDockSlotPanel(final int slot) {
         final String current = store.dockAction(slot);
         // 使用中的选项置顶，其余保持原顺序
@@ -4009,15 +4037,19 @@ public class BrowserActivity extends BaseActivity {
                         toast("请先打开网页");
                         return;
                     }
-                    if (bookmarked) {
+                    boolean isBm = store.isBookmarked(currentUrl);
+                    if (isBm) {
                         store.removeBookmark(currentUrl);
                         toast("已取消收藏");
+                        updateMenuRowIconTitle(v, R.drawable.lb_ic_bookmark_add,
+                                "收藏本页", isHome() ? "首页不可收藏" : currentUrl);
                     } else {
                         store.addBookmark(currentUrl, currentTitle);
                         toast("已加入书签");
+                        updateMenuRowIconTitle(v, R.drawable.lb_ic_bookmark,
+                                "取消收藏", isHome() ? "首页不可收藏" : currentUrl);
                     }
                     scheduleAutoUpload();
-                    p.dismiss();
                 }));
         p.body.addView(BrowserUi.divider(this));
         p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_bookmark, "书签",
@@ -4047,7 +4079,7 @@ public class BrowserActivity extends BaseActivity {
                     address.clearFocus();
                     updateAddress(currentUrl);
                     toast(toTitle ? "地址栏显示网页名称" : "地址栏显示网址");
-                    p.dismiss();
+                    updateMenuRowStatus(v, toTitle ? "网页名称" : "网址", BrowserUi.blue(this));
                 }));
         p.body.addView(BrowserUi.divider(this));
         p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_search, "搜索引擎",
@@ -4066,7 +4098,8 @@ public class BrowserActivity extends BaseActivity {
                 "不记录历史，退出时清理缓存与 Cookie", incognito ? "已开启" : "已关闭",
                 incognito ? BrowserUi.blue(this) : null, v -> {
                     setIncognito(!incognito);
-                    p.dismiss();
+                    updateMenuRowStatus(v, incognito ? "已开启" : "已关闭",
+                            incognito ? BrowserUi.blue(this) : null);
                 }));
         p.body.addView(BrowserUi.divider(this));
         p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_pip, "小窗播放",
@@ -4087,7 +4120,8 @@ public class BrowserActivity extends BaseActivity {
                 store.restoreLast() ? BrowserUi.blue(this) : null, v -> {
                     store.setRestoreLast(!store.restoreLast());
                     toast(store.restoreLast() ? "已开启，下次启动回到上次网页" : "已关闭");
-                    p.dismiss();
+                    updateMenuRowStatus(v, store.restoreLast() ? "已开启" : "已关闭",
+                            store.restoreLast() ? BrowserUi.blue(this) : null);
                 }));
         p.body.addView(BrowserUi.divider(this));
         p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_clipboard, "复制链接提示",
@@ -4099,7 +4133,8 @@ public class BrowserActivity extends BaseActivity {
                         removeClipTip();
                     }
                     toast(store.clipTip() ? "已开启复制提示" : "已关闭复制提示");
-                    p.dismiss();
+                    updateMenuRowStatus(v, store.clipTip() ? "已开启" : "已关闭",
+                            store.clipTip() ? BrowserUi.blue(this) : null);
                 }));
 
         // ---- 广告拦截 ----
@@ -4108,7 +4143,8 @@ public class BrowserActivity extends BaseActivity {
                 "内置域名规则 + 自定义隐藏", AdBlocker.enabled(this) ? "已开启" : "已关闭",
                 AdBlocker.enabled(this) ? BrowserUi.blue(this) : null, v -> {
                     AdBlocker.setEnabled(this, !AdBlocker.enabled(this));
-                    p.dismiss();
+                    updateMenuRowStatus(v, AdBlocker.enabled(this) ? "已开启" : "已关闭",
+                            AdBlocker.enabled(this) ? BrowserUi.blue(this) : null);
                 }));
         p.body.addView(BrowserUi.divider(this));
         p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_target, "标记广告元素",
