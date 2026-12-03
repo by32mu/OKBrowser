@@ -20,7 +20,6 @@ import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -173,6 +172,8 @@ public class BrowserActivity extends BaseActivity {
     private final LinkedHashSet<String> adCheckedRules = new LinkedHashSet<>();
     private boolean incognito;
     private boolean autoHidden;
+    /** 滑动显示停手隐藏：滑动时顶栏+底栏显示，停手后都隐藏（与 autoHidden 互斥）。 */
+    private boolean swipeIdleHidden;
     /** 网页内嵌视频播放时自动隐藏顶/底胶囊，暂停或结束恢复。 */
     /** 返回/前进时若胶囊是滑动隐藏的，新页面加载后继续保持隐藏。 */
     private boolean keepBarsHiddenOnNextPage;
@@ -197,13 +198,19 @@ public class BrowserActivity extends BaseActivity {
     private int topBarHeight;
     private int dockHeight;
     private boolean fullscreenShowing;
-    /** 全屏视频手势：左侧亮度、右侧音量。 */
-    private VideoGestureLayer videoGestureLayer;
-    private TextView videoGestureHint;
-    private float savedScreenBrightness = -1f;
-    private float videoBrightness = -1f;
-    private int videoVolume = -1;
-    private int videoVolumeMax = 15;
+    /** 进入视频全屏前是否已经处于 App 全屏，退出视频全屏时据此恢复。 */
+    private boolean immersiveBeforeVideo;
+    /** 进入视频全屏前的 Activity 方向；横竖屏切换只作用于全屏视频，退出时恢复浏览器原方向。 */
+    private int orientationBeforeVideo = Integer.MIN_VALUE;
+    /** 网页进入全屏后强制黑色衬底，避免页面自身的浅色背景在画面外露白。 */
+    private static final String FULLSCREEN_BLACK_CSS =
+            "(function(){var id='lb_fs_black';if(document.getElementById(id))return;"
+                    + "var s=document.createElement('style');s.id=id;"
+                    + "s.textContent='::backdrop{background:#000!important}"
+                    + ":fullscreen{background-color:#000!important}"
+                    + ":-webkit-full-screen{background-color:#000!important}"
+                    + "video:fullscreen,video:-webkit-full-screen{background-color:#000!important}';"
+                    + "(document.head||document.documentElement).appendChild(s);})()";
     /** 累计滚动位移，达到阈值才收放胶囊（站点往往每次只滚几像素）。 */
     private float pendingScrollDy;
     private long lastJsScrollAt;
@@ -1158,6 +1165,10 @@ public class BrowserActivity extends BaseActivity {
                         tracking = true;
                         fromLeft = downX <= edge;
                         fromRight = downX >= v.getWidth() - edge;
+                        // 「滑动显示停手隐藏」：手指按下即显示胶囊，取消待执行的隐藏
+                        if (swipeIdleModeActive()) {
+                            revealBarsOnSwipe();
+                        }
                         return false;
                     case MotionEvent.ACTION_MOVE:
                         if (!tracking) {
@@ -1168,6 +1179,10 @@ public class BrowserActivity extends BaseActivity {
                         lastX = e.getX();
                         lastY = e.getY();
                         lastTouchAt = SystemClock.uptimeMillis();
+                        // 「滑动显示停手隐藏」：滑动中保持胶囊显示，并不断顺延停手隐藏定时
+                        if (swipeIdleModeActive()) {
+                            revealBarsOnSwipe();
+                        }
                         // 纵向手势兜底：页面脚本没上报滚动时，也能按手指位移收放胶囊
                         if (!fired && Math.abs(stepY) > Math.abs(stepX) * 1.2f
                                 && Math.abs(stepY) >= 0.5f) {
@@ -1212,6 +1227,10 @@ public class BrowserActivity extends BaseActivity {
                         tracking = false;
                         // 离手后仍有惯性滚动，这段时间也不做像素采样
                         lastTouchAt = SystemClock.uptimeMillis();
+                        // 「滑动显示停手隐藏」：停手后定时收起顶栏+底栏
+                        if (swipeIdleModeActive()) {
+                            scheduleSwipeIdleHide();
+                        }
                         return false;
                     default:
                         return false;
@@ -1835,58 +1854,46 @@ public class BrowserActivity extends BaseActivity {
                 callback.onCustomViewHidden();
                 return;
             }
+            // 全屏播放只走网页自己的播放器：容器里只放 WebView 交来的全屏画面，
+            // 不再叠加 App 自建的工具条与手势层，也不强制横竖屏。
             fullscreenShowing = true;
             customViewCallback = callback;
-            rememberVideoBrightnessAndVolume();
+            immersiveBeforeVideo = immersive;
+            orientationBeforeVideo = Integer.MIN_VALUE;
+            // 视频全屏必须真正铺满整屏：隐藏系统栏，并让内容区不再为刘海/系统栏留边，
+            // 否则横屏时全屏容器被内缩，会露出窗口底色的白边。
+            setFullscreenMode(true);
             fullscreen.removeAllViews();
+            view.setBackgroundColor(Color.BLACK);
             fullscreen.addView(view, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            // 手势层铺在视频上方：左半屏调亮度、右半屏调音量，点击透传给视频播放器
-            videoGestureLayer = new VideoGestureLayer(BrowserActivity.this);
-            fullscreen.addView(videoGestureLayer, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            // 顶部工具条：返回 / 小窗 / 下载 / 横竖屏，四个图标同一行、同一水平线
-            fullscreen.addView(buildVideoToolbar(), buildVideoToolbarParams());
-            // 手势提示（亮度/音量百分比），默认隐藏
-            videoGestureHint = BrowserUi.text(BrowserActivity.this, "", 15f, Color.WHITE, true);
-            GradientDrawable hintBg = new GradientDrawable();
-            hintBg.setColor(0xB3000000);
-            hintBg.setCornerRadius(BrowserUi.dp(BrowserActivity.this, 10));
-            videoGestureHint.setBackground(hintBg);
-            videoGestureHint.setGravity(Gravity.CENTER);
-            int hp = BrowserUi.dp(BrowserActivity.this, 11);
-            videoGestureHint.setPadding(hp * 2, hp, hp * 2, hp);
-            videoGestureHint.setVisibility(View.GONE);
-            fullscreen.addView(videoGestureHint, buildVideoHintParams());
+            // 右边缘播放入口：横竖屏/下载/小窗三个按钮常显，不做收纳
+            fullscreen.addView(buildVideoActions(), buildVideoActionsParams());
+            fullscreen.setBackgroundColor(Color.BLACK);
             fullscreen.setVisibility(View.VISIBLE);
-            // 只有进入视频全屏才隐藏顶/底胶囊；普通网页内播放不隐藏
-            updateBarVisibility(true);
-            // 点全屏键直接横屏播放；退出全屏时 onHideCustomView() 会恢复跟随系统方向
-            try {
-                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
-            } catch (Exception ignored) {
+            fillScreenInsets();
+            if (web != null) {
+                web.evaluateJavascript(FULLSCREEN_BLACK_CSS, null);
             }
+            updateBarVisibility(true);
         }
 
         @Override
         public void onHideCustomView() {
             fullscreenShowing = false;
             customViewCallback = null;
-            restoreVideoBrightness();
-            // 退出全屏恢复跟随系统方向，避免被锁在横屏
-            try {
-                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-            } catch (Exception ignored) {
-            }
-            if (videoGestureHint != null) {
-                videoGestureHint.setVisibility(View.GONE);
-            }
-            videoGestureLayer = null;
-            videoGestureHint = null;
             fullscreen.removeAllViews();
             fullscreen.setVisibility(View.GONE);
+            if (!immersiveBeforeVideo) {
+                setFullscreenMode(false);
+            }
+            restoreScreenInsets();
             // 退出视频全屏，恢复顶/底胶囊
             updateBarVisibility(true);
+            if (orientationBeforeVideo != Integer.MIN_VALUE) {
+                setRequestedOrientation(orientationBeforeVideo);
+                orientationBeforeVideo = Integer.MIN_VALUE;
+            }
         }
 
         @Override
@@ -2103,12 +2110,59 @@ public class BrowserActivity extends BaseActivity {
 
     // ---------------- 胶囊显隐与透明度 ----------------
 
+    /** 「滑动显示停手隐藏」当前是否生效：开关开启 + 悬浮 + 普通网页 + 非全屏/沉浸。 */
+    private boolean swipeIdleModeActive() {
+        return store != null && store.swipeShowIdleHide() && store.floatBars()
+                && !isHome() && !immersive && !fullscreenShowing;
+    }
+
+    /** 滑动时显示顶栏+底栏：清掉隐藏态并取消待执行的隐藏定时。 */
+    private void revealBarsOnSwipe() {
+        main.removeCallbacks(swipeIdleHideTask);
+        if (swipeIdleHidden || autoHidden) {
+            swipeIdleHidden = false;
+            autoHidden = false;
+            updateBarVisibility(true);
+        }
+    }
+
+    /** 停手后定时收起顶栏+底栏（覆盖惯性滚动，手指离屏后才真正收）。 */
+    private final Runnable swipeIdleHideTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!swipeIdleModeActive() || isFinishing()) {
+                return;
+            }
+            if (SystemClock.uptimeMillis() - lastTouchAt < 650) {
+                main.postDelayed(this, 400);
+                return;
+            }
+            if (!swipeIdleHidden) {
+                swipeIdleHidden = true;
+                updateBarVisibility(true);
+            }
+        }
+    };
+
+    private void scheduleSwipeIdleHide() {
+        if (!swipeIdleModeActive()) {
+            return;
+        }
+        main.removeCallbacks(swipeIdleHideTask);
+        main.postDelayed(swipeIdleHideTask, 1000);
+    }
+
     private boolean topHiddenNow() {
-        return store.hideTop() || autoHidden || fullscreenShowing || immersive;
+        // swipeIdleHidden 仅在「滑动显示停手隐藏」模式生效，防止状态残留影响主页/其它模式
+        boolean idle = swipeIdleHidden && store != null && store.swipeShowIdleHide()
+                && store.floatBars() && !isHome() && !immersive && !fullscreenShowing;
+        return store.hideTop() || idle || autoHidden || fullscreenShowing || immersive;
     }
 
     private boolean bottomHiddenNow() {
-        return store.hideBottom() || autoHidden || fullscreenShowing || immersive;
+        boolean idle = swipeIdleHidden && store != null && store.swipeShowIdleHide()
+                && store.floatBars() && !isHome() && !immersive && !fullscreenShowing;
+        return store.hideBottom() || idle || autoHidden || fullscreenShowing || immersive;
     }
 
     /** 手动开关、悬浮模式、透明度、导航按钮统一刷新（无动画）。 */
@@ -2116,6 +2170,10 @@ public class BrowserActivity extends BaseActivity {
         if (topBar == null || dockHost == null || webWrap == null || handle == null) {
             return;
         }
+        // 手动切换模式/开关时，清掉「停手隐藏」的临时状态与定时
+        main.removeCallbacks(swipeIdleHideTask);
+        // 新模式开启且是普通网页时，初始就收起胶囊（滑动才唤出）；否则显示
+        swipeIdleHidden = swipeIdleModeActive();
         updateBarAlpha();
         updateWebGeometry();
         updateBarVisibility(false);
@@ -2150,6 +2208,29 @@ public class BrowserActivity extends BaseActivity {
                 webWrap.post(this::updateStatusScrim);
             }
             startScrimSampler();
+        }
+    }
+
+    /** 视频全屏：清掉内容区为系统栏/刘海让出的内边距，让全屏画面铺到屏幕四边。 */
+    private void fillScreenInsets() {
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            content.setPadding(0, 0, 0, 0);
+            content.requestApplyInsets();
+        }
+        if (fullscreen != null) {
+            fullscreen.requestLayout();
+        }
+    }
+
+    /** 退出视频全屏：重新下发 insets，把系统栏/刘海留边还原。 */
+    private void restoreScreenInsets() {
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            content.requestApplyInsets();
+        }
+        if (webWrap != null) {
+            webWrap.requestLayout();
         }
     }
 
@@ -2293,6 +2374,11 @@ public class BrowserActivity extends BaseActivity {
 
     /** 网页滚动回调：记录滚动位置，悬浮模式下自动收放胶囊。 */
     private void onPageScroll(float y, float reportedDelta) {
+        // 「滑动显示停手隐藏」模式：显隐完全由 touch 事件驱动，不走这里的 autoHidden 方向逻辑
+        if (swipeIdleModeActive()) {
+            lastPageScroll = y;
+            return;
+        }
         if (!currentUrl.isEmpty() && !isHome() && y > 0) {
             if (scrollPositions.size() > 300) {
                 scrollPositions.clear();
@@ -2340,6 +2426,9 @@ public class BrowserActivity extends BaseActivity {
 
     /** 手势兜底：JS 没上报滚动（如 transform 滚动或脚本失效）时，按手指位移收放胶囊。 */
     private void autoHideByFinger(float fingerDelta) {
+        if (swipeIdleModeActive()) {
+            return;
+        }
         if (store == null || !store.autoHide() || !store.floatBars()
                 || isHome() || restoringScroll) {
             return;
@@ -4190,6 +4279,16 @@ public class BrowserActivity extends BaseActivity {
                     p.dismiss();
                     sharePage();
                 }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_clipboard, "更新日志",
+                "查看各版本更新内容", null, null, v -> {
+                    openChild(this::showMenu, this::showChangelogPanel);
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_info, "关于 OK 浏览器",
+                "版本、包名与应用简介", null, null, v -> {
+                    openChild(this::showMenu, this::showAboutPanel);
+                }));
 
         // 菜单是根面板，右下角是"关闭"而不是"返回"
         p.addAction("关闭", BrowserUi.secondary(this), v -> {
@@ -4204,6 +4303,99 @@ public class BrowserActivity extends BaseActivity {
         p.root.addView(menuTitle, 0);
 
         p.show();
+    }
+
+    /** 更新日志：按版本与日期列出各版本实际改动。 */
+    private void showChangelogPanel() {
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "更新日志");
+        final String[][] logs = new String[][]{
+                {"1.0.10 · 2026-11-30",
+                        "菜单选项点击后停留在菜单页，开关状态即时刷新、不再闪烁",
+                        "新增「滑动显示停手隐藏」：滑动时显示顶栏与底栏，停手后自动收起",
+                        "视频全屏体验升级：网页自带播放器、右边缘三按钮（横竖屏 / 下载 / 小窗），不再强制横屏，修复横屏白边",
+                        "新增「更新日志」与「关于 OK 浏览器」菜单入口"},
+                {"1.0.9 · 2026-11-30",
+                        "版本维护与稳定性提升"},
+                {"1.0.8 · 2026-11-30",
+                        "视频播放不再自动横屏，仅在手动全屏时才横屏",
+                        "全部提示改为液态胶囊样式"},
+                {"1.0.7 · 2026-11-29",
+                        "H5 网页滑动隐藏胶囊，修复滑动卡顿",
+                        "顶栏、底栏与主页宽度对齐",
+                        "菜单重新分组：主页与外观 / 下载 / 浏览 / 书签与历史 / 广告拦截 / 工具",
+                        "新增保存网页记录：离线保存、打开、分享、编辑、另存",
+                        "视频全屏增强：手势调节亮度与音量、横竖屏切换、下载、小窗",
+                        "主页去除标题小字，下载页适配状态栏"},
+        };
+        for (int i = 0; i < logs.length; i++) {
+            String[] block = logs[i];
+            TextView title = BrowserUi.text(this, "v" + block[0], 14, BrowserUi.blue(this), true);
+            title.setPadding(0, BrowserUi.dp(this, i == 0 ? 2 : 12), 0, BrowserUi.dp(this, 4));
+            p.body.addView(title);
+            for (int j = 1; j < block.length; j++) {
+                TextView item = BrowserUi.text(this, "• " + block[j], 12.5f,
+                        BrowserUi.primary(this), false);
+                item.setPadding(BrowserUi.dp(this, 8), BrowserUi.dp(this, 2), 0, BrowserUi.dp(this, 2));
+                p.body.addView(item);
+            }
+            if (i < logs.length - 1) {
+                p.body.addView(BrowserUi.divider(this));
+            }
+        }
+        p.addBackAction(this);
+        p.show();
+    }
+
+    /** 关于 OK 浏览器：版本、包名与应用简介。 */
+    private void showAboutPanel() {
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "关于 OK 浏览器");
+
+        TextView app = BrowserUi.text(this, "OK 浏览器", 20, BrowserUi.primary(this), true);
+        app.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        app.setPadding(0, BrowserUi.dp(this, 6), 0, BrowserUi.dp(this, 4));
+        p.body.addView(app);
+
+        TextView slogan = BrowserUi.text(this, "轻量 · 液态玻璃 · 广告可标记隐藏 · 视频可探测下载",
+                11.5f, BrowserUi.secondary(this), false);
+        slogan.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        slogan.setPadding(0, 0, 0, BrowserUi.dp(this, 10));
+        p.body.addView(slogan);
+
+        p.body.addView(BrowserUi.divider(this));
+        addAboutRow(p, "版本", appVersion());
+        p.body.addView(BrowserUi.divider(this));
+        addAboutRow(p, "包名", getPackageName());
+        p.body.addView(BrowserUi.divider(this));
+        addAboutRow(p, "内核", "系统 WebView");
+        p.body.addView(BrowserUi.divider(this));
+        addAboutRow(p, "简介", "基于系统 WebView 的轻量浏览器，支持无痕浏览、广告拦截、油猴脚本、WebDAV 同步与视频探测下载。");
+
+        p.addBackAction(this);
+        p.show();
+    }
+
+    private void addAboutRow(BrowserUi.Panel p, String label, String value) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, BrowserUi.dp(this, 9), 0, BrowserUi.dp(this, 9));
+        TextView l = BrowserUi.text(this, label, 13, BrowserUi.secondary(this), false);
+        row.addView(l, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        TextView v = BrowserUi.text(this, value, 13, BrowserUi.primary(this), false);
+        LinearLayout.LayoutParams vl = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        vl.leftMargin = BrowserUi.dp(this, 12);
+        row.addView(v, vl);
+        p.body.addView(row);
+    }
+
+    private String appVersion() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionName + " (" + pi.versionCode + ")";
+        } catch (Exception e) {
+            return "未知版本";
+        }
     }
 
     /** 主页子页：设为主页 / 自定义主页 / 恢复内置。 */
@@ -4277,9 +4469,29 @@ public class BrowserActivity extends BaseActivity {
         p.body.addView(BrowserUi.rowAction(this, "滑动自动隐藏",
                 "下滑网页收起胶囊，上滑恢复（悬浮模式）", store.autoHide() ? "已开启" : "已关闭",
                 store.autoHide() ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
-                    store.setAutoHide(!store.autoHide());
+                    boolean on = !store.autoHide();
+                    store.setAutoHide(on);
+                    if (on) {
+                        store.setSwipeShowIdleHide(false); // 与「滑动显示停手隐藏」互斥
+                    }
                     autoHidden = false;
+                    swipeIdleHidden = false;
                     applyBarSettings();
+                    p.dismiss();
+                    showAppearancePanel();
+                }));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowAction(this, "滑动显示停手隐藏",
+                "滑动时显示顶栏和底栏，停手后自动隐藏（悬浮模式）",
+                store.swipeShowIdleHide() ? "已开启" : "已关闭",
+                store.swipeShowIdleHide() ? BrowserUi.blue(this) : BrowserUi.secondary(this), v -> {
+                    boolean on = !store.swipeShowIdleHide();
+                    store.setSwipeShowIdleHide(on);
+                    if (on) {
+                        store.setAutoHide(false); // 与「滑动自动隐藏」互斥
+                    }
+                    autoHidden = false;
+                    applyBarSettings(); // 内部按新模式重置 swipeIdleHidden（开→初始隐藏）
                     p.dismiss();
                     showAppearancePanel();
                 }));
@@ -4653,333 +4865,44 @@ public class BrowserActivity extends BaseActivity {
 
     // ---------------- 画中画 / 小窗 ----------------
 
-    /** 全屏视频顶部工具条：返回、小窗、下载、横竖屏，统一图标按钮、统一水平线。 */
-    private View buildVideoToolbar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        int size = BrowserUi.dp(this, 40);
-        int pad = BrowserUi.dp(this, 9);
-
-        ImageButton back = videoToolButton(R.drawable.lb_ic_back, "退出全屏", v -> {
-            if (customViewCallback != null) {
-                customViewCallback.onCustomViewHidden();
-            }
-        });
-        bar.addView(back, new LinearLayout.LayoutParams(size, size));
-
-        // 「小窗」文字改成图标，与返回箭头同一行
-        ImageButton pip = videoToolButton(R.drawable.lb_ic_pip, "小窗播放", v -> enterPipMode());
-        bar.addView(pip, new LinearLayout.LayoutParams(size, size));
-
-        ImageButton download = videoToolButton(R.drawable.lb_ic_download, "下载当前视频", v -> {
-            downloadCurrentVideo();
-        });
-        bar.addView(download, new LinearLayout.LayoutParams(size, size));
-
-        ImageButton rotate = videoToolButton(R.drawable.lb_ic_rotate, "横竖屏切换", v -> {
-            toggleVideoOrientation();
-        });
-        bar.addView(rotate, new LinearLayout.LayoutParams(size, size));
-
-        return bar;
+    /** 全屏时贴在右边缘的播放入口：横竖屏、下载、小窗三个按钮直接展示，不做收纳。 */
+    private View buildVideoActions() {
+        LinearLayout tray = new LinearLayout(this);
+        tray.setOrientation(LinearLayout.VERTICAL);
+        tray.setGravity(Gravity.CENTER);
+        tray.addView(videoActionButton(R.drawable.lb_ic_rotate, "横竖屏切换",
+                v -> toggleVideoOrientation()));
+        tray.addView(videoActionButton(R.drawable.lb_ic_download, "下载当前视频",
+                v -> downloadCurrentVideo()));
+        tray.addView(videoActionButton(R.drawable.lb_ic_pip, "小窗播放",
+                v -> enterPipMode()));
+        return tray;
     }
 
-    private ImageButton videoToolButton(int icon, String desc, View.OnClickListener click) {
+    private ImageButton videoActionButton(int icon, String desc, View.OnClickListener click) {
         ImageButton b = new ImageButton(this);
         b.setBackgroundResource(R.drawable.lb_bg_video_tool);
         b.setImageResource(icon);
         b.setImageTintList(ColorStateList.valueOf(Color.WHITE));
+        b.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int pad = BrowserUi.dp(this, 9);
         b.setPadding(pad, pad, pad, pad);
+        b.setAlpha(0.72f);
         b.setContentDescription(desc);
         b.setOnClickListener(click);
+        int size = BrowserUi.dp(this, 40);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
+        lp.topMargin = BrowserUi.dp(this, 6);
+        b.setLayoutParams(lp);
         return b;
     }
 
-    private FrameLayout.LayoutParams buildVideoToolbarParams() {
+    private FrameLayout.LayoutParams buildVideoActionsParams() {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.TOP | Gravity.START;
-        lp.topMargin = BrowserUi.dp(this, 18);
-        lp.leftMargin = BrowserUi.dp(this, 10);
+        lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        lp.rightMargin = BrowserUi.dp(this, 8);
         return lp;
-    }
-
-    private FrameLayout.LayoutParams buildVideoHintParams() {
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.CENTER;
-        return lp;
-    }
-
-    // ---------------- 全屏视频：亮度 / 音量手势 ----------------
-
-    /** 左半屏上下滑调亮度，右半屏上下滑调音量；轻点透传给视频播放器。 */
-    private final class VideoGestureLayer extends View {
-        private float downX;
-        private float downY;
-        private boolean adjusting;
-        private boolean brightnessMode;
-        private float startValue;
-        /** 横向滑动快进快退：按下手时查询视频当前位置/时长。 */
-        private boolean seeking;
-        private boolean videoTimeReady;
-        private double seekStartTime;
-        private double seekDuration;
-        private long lastSeekApplyAt;
-        private final ViewConfiguration cfg = ViewConfiguration.get(BrowserActivity.this);
-
-        VideoGestureLayer(Context c) {
-            super(c);
-            setClickable(true);
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent ev) {
-            if (!fullscreenShowing) {
-                return false;
-            }
-            int h = Math.max(1, getHeight());
-            float x = ev.getX();
-            float y = ev.getY();
-            switch (ev.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downX = x;
-                    downY = y;
-                    adjusting = false;
-                    seeking = false;
-                    videoTimeReady = false;
-                    queryVideoTime();
-                    return true;
-                case MotionEvent.ACTION_MOVE: {
-                    float dx = x - downX;
-                    float dy = y - downY;
-                    if (!adjusting && !seeking) {
-                        // 明显横向滑动＝快进快退（WebView 自带播放器不响应拖动，自己做）
-                        if (Math.abs(dx) > cfg.getScaledTouchSlop()
-                                && Math.abs(dx) > Math.abs(dy)) {
-                            if (!videoTimeReady) {
-                                return false;
-                            }
-                            seeking = true;
-                            return true;
-                        }
-                        if (Math.abs(dy) < cfg.getScaledTouchSlop()) {
-                            return true;
-                        }
-                        adjusting = true;
-                        brightnessMode = downX < getWidth() / 2f;
-                        startValue = brightnessMode ? currentBrightness() : videoVolume;
-                    }
-                    if (seeking) {
-                        applySeekGesture(dx);
-                        return true;
-                    }
-                    // 上滑增大，整屏高度对应满量程
-                    float delta = -dy / h;
-                    if (brightnessMode) {
-                        float v = Math.max(0.01f, Math.min(1f, startValue + delta));
-                        videoBrightness = v;
-                        applyBrightness(v);
-                        showVideoHint("亮度 " + Math.round(v * 100) + "%");
-                    } else {
-                        int v = Math.round(startValue + delta * videoVolumeMax);
-                        v = Math.max(0, Math.min(videoVolumeMax, v));
-                        setVolume(v);
-                        showVideoHint("音量 " + (videoVolumeMax == 0 ? 0
-                                : Math.round(v * 100f / videoVolumeMax)) + "%");
-                    }
-                    return true;
-                }
-                case MotionEvent.ACTION_UP:
-                    if (seeking) {
-                        applySeekGesture(x - downX);
-                        seeking = false;
-                        hideVideoHintDelayed();
-                        return true;
-                    }
-                    if (!adjusting) {
-                        // 当成点击：透传给下面的视频 view 播放/暂停
-                        performVideoClick(x, y);
-                    }
-                    adjusting = false;
-                    hideVideoHintDelayed();
-                    return true;
-                case MotionEvent.ACTION_CANCEL:
-                    adjusting = false;
-                    seeking = false;
-                    hideVideoHintDelayed();
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
-        /** 横向位移映射到快进/快退秒数，滑动中节流实时拖动，显示提示。 */
-        private void applySeekGesture(float dx) {
-            double range = seekDuration > 0 ? Math.min(300, Math.max(15, seekDuration / 8.0)) : 90;
-            double target = seekStartTime + dx / Math.max(1, getWidth()) * range;
-            if (target < 0) {
-                target = 0;
-            }
-            if (seekDuration > 0 && target > seekDuration) {
-                target = seekDuration;
-            }
-            double offset = target - seekStartTime;
-            showVideoHint(Math.abs(offset) < 1 ? "快进 1 秒"
-                    : (offset > 0 ? "快进 " + Math.round(offset) + " 秒"
-                       : "快退 " + Math.round(-offset) + " 秒"));
-            long now = android.os.SystemClock.uptimeMillis();
-            if (now - lastSeekApplyAt > 300) {
-                lastSeekApplyAt = now;
-                seekVideoTo(target);
-            }
-        }
-    }
-
-    private void showVideoHint(String text) {
-        if (videoGestureHint == null) {
-            return;
-        }
-        videoGestureHint.setText(text);
-        videoGestureHint.setVisibility(View.VISIBLE);
-    }
-
-    private void hideVideoHintDelayed() {
-        if (videoGestureHint == null) {
-            return;
-        }
-        videoGestureHint.removeCallbacks(hideHintTask);
-        videoGestureHint.postDelayed(hideHintTask, 900);
-    }
-
-    private final Runnable hideHintTask = () -> {
-        if (videoGestureHint != null) {
-            videoGestureHint.setVisibility(View.GONE);
-        }
-    };
-
-    /** 按下手时查询当前视频的 位置:时长，用于快进快退计算。 */
-    private void queryVideoTime() {
-        if (web == null) {
-            return;
-        }
-        web.evaluateJavascript(
-                "(function(){try{var b=null,v=document.querySelectorAll('video');"
-                        + "for(var i=0;i<v.length;i++){if(v[i].duration>0"
-                        + "&&(!b||v[i].duration>b.duration)){b=v[i];}}"
-                        + "return b?(b.currentTime+':'+b.duration):':';}catch(e){return ':';}})()",
-                value -> {
-                    if (value == null) {
-                        return;
-                    }
-                    String s = value.replace("\"", "").trim();
-                    int c = s.indexOf(':');
-                    if (c <= 0) {
-                        return;
-                    }
-                    try {
-                        double cur = Double.parseDouble(s.substring(0, c));
-                        double dur = Double.parseDouble(s.substring(c + 1));
-                        videoGestureSeekBase(cur, dur);
-                    } catch (Exception ignored) {
-                    }
-                });
-    }
-
-    /** 主线程回调：记录快进快退基准。 */
-    private void videoGestureSeekBase(double cur, double dur) {
-        if (videoGestureLayer != null) {
-            videoGestureLayer.seekStartTime = cur;
-            videoGestureLayer.seekDuration = dur;
-            videoGestureLayer.videoTimeReady = true;
-        }
-    }
-
-    /** 通过 JS 拖动网页视频进度。 */
-    private void seekVideoTo(double sec) {
-        if (web == null) {
-            return;
-        }
-        String js = "(function(){try{var b=null,v=document.querySelectorAll('video');"
-                + "for(var i=0;i<v.length;i++){if(v[i].duration>0"
-                + "&&(!b||v[i].duration>b.duration)){b=v[i];}}"
-                + "if(b){b.currentTime=" + String.format(java.util.Locale.US, "%.2f", sec) + ";}}"
-                + "catch(e){}})()";
-        web.evaluateJavascript(js, null);
-    }
-
-    private void performVideoClick(float x, float y) {        if (fullscreen == null || fullscreen.getChildCount() == 0) {
-            return;
-        }
-        // 第 0 个 child 是 WebView 的 custom view，把点击透传给它
-        View video = fullscreen.getChildAt(0);
-        long now = android.os.SystemClock.uptimeMillis();
-        MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0);
-        MotionEvent up = MotionEvent.obtain(now, now, MotionEvent.ACTION_UP, x, y, 0);
-        video.dispatchTouchEvent(down);
-        video.dispatchTouchEvent(up);
-        down.recycle();
-        up.recycle();
-    }
-
-    private AudioManager videoAudio() {
-        return (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-    }
-
-    private float currentBrightness() {
-        if (videoBrightness > 0) {
-            return videoBrightness;
-        }
-        try {
-            float sys = android.provider.Settings.System.getFloat(getContentResolver(),
-                    android.provider.Settings.System.SCREEN_BRIGHTNESS, 0.5f);
-            return Math.max(0.01f, Math.min(1f, sys));
-        } catch (Exception e) {
-            return 0.5f;
-        }
-    }
-
-    private void applyBrightness(float value) {
-        try {
-            WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.screenBrightness = value;
-            getWindow().setAttributes(lp);
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void rememberVideoBrightnessAndVolume() {
-        try {
-            savedScreenBrightness = getWindow().getAttributes().screenBrightness;
-        } catch (Exception e) {
-            savedScreenBrightness = -1;
-        }
-        videoBrightness = -1f;
-        AudioManager am = videoAudio();
-        if (am != null) {
-            videoVolumeMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            videoVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-        }
-    }
-
-    private void restoreVideoBrightness() {
-        try {
-            WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.screenBrightness = savedScreenBrightness;
-            getWindow().setAttributes(lp);
-        } catch (Exception ignored) {
-        }
-        videoBrightness = -1f;
-    }
-
-    private void setVolume(int value) {
-        AudioManager am = videoAudio();
-        if (am != null) {
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
-            videoVolume = value;
-        }
     }
 
     /** 下载当前播放的视频：优先用已解密的 HLS，其次按探测到的媒体类型下载。 */
@@ -5014,16 +4937,15 @@ public class BrowserActivity extends BaseActivity {
         }
     }
 
-    /** 横竖屏切换：在强制横屏 / 强制竖屏之间切换。 */
+    /** 横竖屏切换：只调整视频全屏期间的方向，退出全屏时恢复浏览器原方向。 */
     private void toggleVideoOrientation() {
-        int cur = getRequestedOrientation();
-        if (cur == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                || cur == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+        if (orientationBeforeVideo == Integer.MIN_VALUE) {
+            orientationBeforeVideo = getRequestedOrientation();
+        }
+        if (getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-            toast("已切换为竖屏");
         } else {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
-            toast("已切换为横屏");
         }
     }
 
@@ -5176,6 +5098,13 @@ public class BrowserActivity extends BaseActivity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (fullscreenShowing) {
+            // 旋转后系统栏可能重新出现，保持隐藏并让全屏画面继续铺满整屏
+            WindowInsetsControllerCompat controller =
+                    WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+            controller.hide(WindowInsetsCompat.Type.systemBars());
+            fillScreenInsets();
+        }
         boolean night = (newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         if (night == lastNightMode) {
@@ -6639,6 +6568,7 @@ public class BrowserActivity extends BaseActivity {
         main.removeCallbacks(clipCheckTask);
         main.removeCallbacks(clipTipTimeout);
         main.removeCallbacks(liquidToastTimeout);
+        main.removeCallbacks(swipeIdleHideTask);
         clearPageCache();
         if (web != null) {
             if (incognito) {

@@ -19,6 +19,7 @@ public class BrowserStore {
     private static final String KEY_UA_ALLOW = "lb_ua_allow_";
     private static final String KEY_UA_CUSTOM = "lb_ua_custom";
     private static final String KEY_AUTO_HIDE = "lb_auto_hide";
+    private static final String KEY_SWIPE_SHOW_IDLE_HIDE = "lb_swipe_show_idle_hide";
     private static final String KEY_HIDE_TOP = "lb_hide_top";
     private static final String KEY_HIDE_BOTTOM = "lb_hide_bottom";
     private static final String KEY_BAR_ALPHA = "lb_bar_alpha_v2";
@@ -325,6 +326,15 @@ public class BrowserStore {
 
     public void setAutoHide(boolean on) {
         prefs.edit().putBoolean(KEY_AUTO_HIDE, on).apply();
+    }
+
+    /** 滑动显示停手隐藏：滑动时顶栏+底栏都显示，停手后都隐藏（与滑动自动隐藏互斥）。 */
+    public boolean swipeShowIdleHide() {
+        return prefs.getBoolean(KEY_SWIPE_SHOW_IDLE_HIDE, false);
+    }
+
+    public void setSwipeShowIdleHide(boolean on) {
+        prefs.edit().putBoolean(KEY_SWIPE_SHOW_IDLE_HIDE, on).apply();
     }
 
     public boolean hideTop() {
