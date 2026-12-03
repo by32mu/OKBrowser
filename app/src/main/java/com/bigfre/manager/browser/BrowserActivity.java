@@ -198,6 +198,9 @@ public class BrowserActivity extends BaseActivity {
     private int topBarHeight;
     private int dockHeight;
     private boolean fullscreenShowing;
+    /** 本次 Activity 是否由外部 ACTION_VIEW（其它应用的"在浏览器中打开"）拉起；
+     *  为 true 时，网页退到起点后再按返回直接结束本任务、回到来源应用，而不是回 OK 主页。 */
+    private boolean launchedFromExternal;
     /** 进入视频全屏前是否已经处于 App 全屏，退出视频全屏时据此恢复。 */
     private boolean immersiveBeforeVideo;
     /** 进入视频全屏前的 Activity 方向；横竖屏切换只作用于全屏视频，退出时恢复浏览器原方向。 */
@@ -319,15 +322,16 @@ public class BrowserActivity extends BaseActivity {
                 });
 
         restoreTabs(savedInstanceState);
+        String externalStart = intentUrl(getIntent());
+        launchedFromExternal = externalStart != null;
         if (savedInstanceState != null) {
             currentUrl = savedInstanceState.getString(STATE_URL, "");
             markMode = savedInstanceState.getBoolean(STATE_MARK, false);
             web.restoreState(savedInstanceState);
             updateAddress(currentUrl);
         } else {
-            String start = intentUrl(getIntent());
-            if (start != null) {
-                loadUrl(start);
+            if (externalStart != null) {
+                loadUrl(externalStart);
             } else if (store.restoreLast() && !store.lastPage().isEmpty()) {
                 // 开启「启动时打开上次关闭的网页」后直接回到上次页面
                 loadUrl(store.lastPage());
@@ -348,7 +352,11 @@ public class BrowserActivity extends BaseActivity {
         setIntent(intent);
         String url = intentUrl(intent);
         if (url != null) {
+            launchedFromExternal = true;
             loadUrl(url);
+        } else if (intent != null && !Intent.ACTION_VIEW.equals(intent.getAction())) {
+            // 从桌面图标等非 VIEW 方式再次进入，恢复常规返回逻辑
+            launchedFromExternal = false;
         }
     }
 
@@ -4309,11 +4317,16 @@ public class BrowserActivity extends BaseActivity {
     private void showChangelogPanel() {
         BrowserUi.Panel p = BrowserUi.listPanel(this, "更新日志");
         final String[][] logs = new String[][]{
+                {"1.0.12 · 2026-12-03",
+                        "修复其它应用「在浏览器中打开」时页面被塞进对方界面的问题：改用独立任务栈，不再与来源应用混在一起",
+                        "外部链接打开后按返回直接回到来源应用，并保留已打开的标签页"},
+                {"1.0.11 · 2026-12-03",
+                        "菜单「分享本页」下方新增「更新日志」与「关于 OK 浏览器」",
+                        "清理废弃代码，安装包更精简"},
                 {"1.0.10 · 2026-11-30",
                         "菜单选项点击后停留在菜单页，开关状态即时刷新、不再闪烁",
                         "新增「滑动显示停手隐藏」：滑动时显示顶栏与底栏，停手后自动收起",
-                        "视频全屏体验升级：网页自带播放器、右边缘三按钮（横竖屏 / 下载 / 小窗），不再强制横屏，修复横屏白边",
-                        "新增「更新日志」与「关于 OK 浏览器」菜单入口"},
+                        "视频全屏体验升级：网页自带播放器、右边缘三按钮（横竖屏 / 下载 / 小窗），不再强制横屏，修复横屏白边"},
                 {"1.0.9 · 2026-11-30",
                         "版本维护与稳定性提升"},
                 {"1.0.8 · 2026-11-30",
@@ -6552,6 +6565,14 @@ public class BrowserActivity extends BaseActivity {
         }
         if (canGoBackAny()) {
             navigateBack();
+            return;
+        }
+        // 由其它应用「在浏览器中打开」拉起时，网页退到起点后按返回把浏览器退到后台，
+        // 直接露出并回到来源应用，而不是回 OK 主页（否则用户会觉得"退不出去"）。
+        // 用 moveTaskToBack 而非 finish：保留浏览器标签页状态，下次点图标还能回来。
+        if (launchedFromExternal) {
+            launchedFromExternal = false;
+            moveTaskToBack(true);
             return;
         }
         if (!isHome()) {
