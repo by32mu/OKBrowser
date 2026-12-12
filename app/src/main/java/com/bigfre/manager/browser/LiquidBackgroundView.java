@@ -2,7 +2,6 @@ package com.bigfre.manager.browser;
 
 import android.content.Context;
 import android.content.res.Configuration;
-import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -13,7 +12,6 @@ import android.util.AttributeSet;
 import android.view.View;
 
 import androidx.annotation.Nullable;
-import androidx.core.content.ContextCompat;
 
 /**
  * 液态背景：基础渐变 + 多个缓慢漂移的柔性色团。
@@ -64,17 +62,18 @@ public class LiquidBackgroundView extends View {
     }
 
     private void applyColors(Context context) {
+        int theme = LiquidThemes.get(context);
         int alpha = night ? 176 : 120;
-        blobs[0].color = withAlpha(ContextCompat.getColor(context, R.color.lb_blob_violet), alpha);
-        blobs[1].color = withAlpha(ContextCompat.getColor(context, R.color.lb_blob_blue), alpha);
-        blobs[2].color = withAlpha(ContextCompat.getColor(context, R.color.lb_blob_pink),
+        blobs[0].color = withAlpha(LiquidThemes.blobColor(theme, night, 0), alpha);
+        blobs[1].color = withAlpha(LiquidThemes.blobColor(theme, night, 1), alpha);
+        blobs[2].color = withAlpha(LiquidThemes.blobColor(theme, night, 2),
                 (int) (alpha * 0.85f));
-        blobs[3].color = withAlpha(ContextCompat.getColor(context, R.color.lb_blob_mint), alpha);
+        blobs[3].color = withAlpha(LiquidThemes.blobColor(theme, night, 3), alpha);
         for (Blob b : blobs) {
             float r = Math.max(1f, b.radius * width);
             b.shader = new RadialGradient(0, 0, r, b.color, 0x00000000, Shader.TileMode.CLAMP);
         }
-        buildBackground(context.getResources());
+        buildBackground(context);
     }
 
     private static Blob blob(float bx, float by, float tx, float ty, float r,
@@ -101,20 +100,21 @@ public class LiquidBackgroundView extends View {
         super.onSizeChanged(w, h, oldw, oldh);
         width = w;
         height = h;
-        buildBackground(getResources());
+        buildBackground(getContext());
         for (Blob b : blobs) {
             float r = Math.max(1f, b.radius * w);
             b.shader = new RadialGradient(0, 0, r, b.color, 0x00000000, Shader.TileMode.CLAMP);
         }
     }
 
-    private void buildBackground(Resources res) {
+    private void buildBackground(Context context) {
         if (width == 0 || height == 0) {
             return;
         }
+        int theme = LiquidThemes.get(context);
         LinearGradient shader = new LinearGradient(0, 0, width * 0.4f, height,
-                res.getColor(R.color.lb_bg_top),
-                res.getColor(R.color.lb_bg_bottom),
+                LiquidThemes.bgTop(theme, night),
+                LiquidThemes.bgBottom(theme, night),
                 Shader.TileMode.CLAMP);
         bgPaint.setShader(shader);
     }

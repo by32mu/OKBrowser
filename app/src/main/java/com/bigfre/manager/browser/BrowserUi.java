@@ -281,6 +281,12 @@ public final class BrowserUi {
         public final LinearLayout actions;
         private final boolean fixedHeight;
         private ScrollView scroll;
+        /** 底部按钮按宽度自动换行：actionRow 是当前行，actionRowUsed 是本行已用宽度。 */
+        private LinearLayout actionRow;
+        private int actionRowUsed;
+        private int actionRowMaxWidth;
+        /** 最近一次 addAction 创建的按钮，供调用方改文字（如全选/取消全选）。 */
+        public TextView lastAction;
 
         Panel(Context c, String title, boolean fixedHeight) {
             this.fixedHeight = fixedHeight;
@@ -321,11 +327,45 @@ public final class BrowserUi {
             }
 
             actions = new LinearLayout(c);
-            actions.setOrientation(LinearLayout.HORIZONTAL);
-            actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            // 竖向容器，内部按可用宽度自动分成多行，避免按钮被压成窄条
+            actions.setOrientation(LinearLayout.VERTICAL);
             actions.setPadding(0, dp(c, 12), 0, 0);
             root.addView(actions, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            int screenW = c.getResources().getDisplayMetrics().widthPixels;
+            actionRowMaxWidth = Math.min((int) (screenW * 0.88f), dp(c, 400)) - dp(c, 36);
+        }
+
+        private void newActionRow() {
+            Context c = actions.getContext();
+            actionRow = new LinearLayout(c);
+            actionRow.setOrientation(LinearLayout.HORIZONTAL);
+            actionRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (actions.getChildCount() > 0) {
+                lp.topMargin = dp(c, 8);
+            }
+            actions.addView(actionRow, lp);
+            actionRowUsed = 0;
+        }
+
+        /** 把胶囊按钮按当前行剩余宽度放入 actions，放不下就换行。 */
+        private void placePill(TextView b) {
+            Context c = actions.getContext();
+            int gap = dp(c, 8);
+            b.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            int w = b.getMeasuredWidth() + gap;
+            if (actionRow == null
+                    || (actionRow.getChildCount() > 0 && actionRowUsed + w > actionRowMaxWidth)) {
+                newActionRow();
+            }
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = gap;
+            actionRow.addView(b, lp);
+            actionRowUsed += w;
         }
 
         private void applyPanelAlpha() {
@@ -343,10 +383,8 @@ public final class BrowserUi {
 
         public Panel addAction(String text, int textColor, View.OnClickListener click) {
             TextView b = pill(actions.getContext(), text, textColor, click);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.leftMargin = dp(actions.getContext(), 8);
-            actions.addView(b, lp);
+            placePill(b);
+            lastAction = b;
             return this;
         }
 
@@ -358,10 +396,7 @@ public final class BrowserUi {
                 }
                 dismiss();
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.leftMargin = dp(c, 8);
-            actions.addView(b, lp);
+            placePill(b);
             return this;
         }
 
@@ -382,10 +417,13 @@ public final class BrowserUi {
             if (fixedHeight) {
                 // 条目少时窗口收紧，条目多时最多占屏 68% 并在内部滚动
                 int maxH = (int) (screenH * 0.68f);
-                body.measure(View.MeasureSpec.makeMeasureSpec(
-                                Math.max(1, lp.width - dp(c, 36)), View.MeasureSpec.AT_MOST),
+                int innerW = Math.max(1, lp.width - dp(c, 36));
+                body.measure(View.MeasureSpec.makeMeasureSpec(innerW, View.MeasureSpec.AT_MOST),
                         View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-                int desired = body.getMeasuredHeight() + dp(c, 132);
+                // 底部按钮可能换成多行，按实测高度算，避免挤掉内容区
+                actions.measure(View.MeasureSpec.makeMeasureSpec(innerW, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                int desired = body.getMeasuredHeight() + actions.getMeasuredHeight() + dp(c, 96);
                 lp.height = Math.max(dp(c, 220), Math.min(maxH, desired));
             } else {
                 lp.height = WindowManager.LayoutParams.WRAP_CONTENT;

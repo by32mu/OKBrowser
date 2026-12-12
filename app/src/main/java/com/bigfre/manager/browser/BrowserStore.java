@@ -19,11 +19,18 @@ public class BrowserStore {
     private static final String KEY_UA_ALLOW = "lb_ua_allow_";
     private static final String KEY_UA_CUSTOM = "lb_ua_custom";
     private static final String KEY_AUTO_HIDE = "lb_auto_hide";
+    private static final String KEY_AUTO_HIDE_VER = "lb_auto_hide_ver";
     private static final String KEY_SWIPE_SHOW_IDLE_HIDE = "lb_swipe_show_idle_hide";
     private static final String KEY_HIDE_TOP = "lb_hide_top";
     private static final String KEY_HIDE_BOTTOM = "lb_hide_bottom";
     private static final String KEY_BAR_ALPHA = "lb_bar_alpha_v2";
     private static final String KEY_FLOAT_BARS = "lb_float_bars";
+    /** 胶囊位置模式：float_both 顶底都悬浮（默认）/ place_both 顶底都占位 / place_top 仅顶栏占位 */
+    private static final String KEY_BAR_MODE = "lb_bar_mode_v2";
+    private static final String KEY_BAR_MODE_VER = "lb_bar_mode_ver";
+    public static final String BAR_FLOAT_BOTH = "float_both";
+    public static final String BAR_PLACE_BOTH = "place_both";
+    public static final String BAR_PLACE_TOP = "place_top";
     private static final String KEY_HOME_URL = "lb_home_url";
     private static final String KEY_SCRIPTS = "lb_scripts";
     private static final String KEY_DAV_URL = "lb_dav_url";
@@ -31,6 +38,7 @@ public class BrowserStore {
     private static final String KEY_DAV_PASS = "lb_dav_pass";
     private static final String KEY_DAV_AUTO = "lb_dav_auto";
     private static final String KEY_ADDRESS_MODE = "lb_address_mode";
+    private static final String KEY_ADDRESS_MODE_VER = "lb_address_mode_ver";
     private static final String KEY_FONT_SIZE = "lb_font_size";
     private static final String KEY_CLIP_TIP = "lb_clip_tip";
     private static final String KEY_TIP_BAR_HIDDEN = "lb_home_tipbar_hidden";
@@ -73,17 +81,21 @@ public class BrowserStore {
 
     public static class Item {
         public final String url;
-        public final String title;
+        public String title;
         public final long time;
         /** 自定义图标（data:image/... 或空串表示用首字）。 */
         public String icon = "";
         /** 是否显示在主页书签网格。 */
         public boolean home = true;
+        /** 所属文件夹（空串=未分组）。导入 Netscape HTML 时从 H3 标签读取。 */
+        public String folder = "";
 
         Item(String url, String title, long time) {
             this.url = url;
             this.title = title;
             this.time = time;
+            // 新建书签默认不入主页网格，手动"加入到主页"才进
+            this.home = false;
         }
     }
 
@@ -119,6 +131,7 @@ public class BrowserStore {
                 Item it = new Item(url, o.optString("t", url), o.optLong("time", 0));
                 it.icon = o.optString("i", "");
                 it.home = o.optInt("h", 1) != 0;
+                it.folder = o.optString("f", "");
                 list.add(it);
             }
         } catch (Exception ignored) {
@@ -138,6 +151,9 @@ public class BrowserStore {
                     o.put("i", it.icon);
                 }
                 o.put("h", it.home ? 1 : 0);
+                if (it.folder != null && !it.folder.isEmpty()) {
+                    o.put("f", it.folder);
+                }
                 arr.put(o);
             } catch (Exception ignored) {
             }
@@ -171,7 +187,8 @@ public class BrowserStore {
         }
         List<Item> list = bookmarks();
         String keepIcon = icon == null ? "" : icon;
-        boolean keepHome = true;
+        // 新增书签默认不进主页网格；仅当同地址已存在时沿用原来的 home 值
+        boolean keepHome = false;
         for (int i = 0; i < list.size(); i++) {
             if (list.get(i).url.equals(url)) {
                 if (keepIcon.isEmpty()) {
@@ -190,13 +207,60 @@ public class BrowserStore {
         write(KEY_BOOKMARKS, list);
     }
 
+    /**
+     * 批量导入书签：整个过程只读一次、写一次，避免逐条导入时 O(n²) 卡顿。
+     * 已存在的同地址条目保留原图标与主页状态，只更新标题/分组；新增条目默认不进主页。
+     * 返回真正新增的条数。
+     */
+    public int addBookmarksBatch(List<Item> incoming) {
+        if (incoming == null || incoming.isEmpty()) {
+            return 0;
+        }
+        List<Item> list = bookmarks();
+        java.util.HashMap<String, Item> exist = new java.util.HashMap<>();
+        for (Item it : list) {
+            exist.put(it.url, it);
+        }
+        int added = 0;
+        // 导入文件内部也可能有重复地址，用 LinkedHashSet 去重（保留首次出现）
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+        for (Item in : incoming) {
+            if (in.url == null || in.url.isEmpty() || in.url.startsWith("file:")) {
+                continue;
+            }
+            if (!seen.add(in.url)) {
+                continue;
+            }
+            Item old = exist.get(in.url);
+            if (old != null) {
+                // 已存在：仅补全标题和分组，不动图标与主页状态
+                old.title = in.title == null || in.title.isEmpty() ? old.title : in.title;
+                if (in.folder != null && !in.folder.isEmpty()) {
+                    old.folder = in.folder;
+                }
+                continue;
+            }
+            Item it = new Item(in.url, in.title == null || in.title.isEmpty() ? in.url : in.title,
+                    in.time > 0 ? in.time : System.currentTimeMillis());
+            it.icon = in.icon == null ? "" : in.icon;
+            it.home = false;
+            it.folder = in.folder == null ? "" : in.folder;
+            list.add(it);
+            added++;
+        }
+        if (added > 0) {
+            write(KEY_BOOKMARKS, list);
+        }
+        return added;
+    }
+
     /** 编辑书签：可改名称、地址与图标，地址变化时按旧地址定位。 */
     public void updateBookmark(String oldUrl, String newUrl, String title, String icon) {
         if (newUrl == null || newUrl.isEmpty()) {
             return;
         }
         List<Item> list = bookmarks();
-        boolean keepHome = true;
+        boolean keepHome = false;
         for (int i = 0; i < list.size(); i++) {
             if (list.get(i).url.equals(oldUrl)) {
                 keepHome = list.get(i).home;
@@ -229,14 +293,26 @@ public class BrowserStore {
     }
 
     public void removeBookmark(String url) {
+        removeBookmarks(java.util.Collections.singleton(url));
+    }
+
+    /** 批量删除：只写一次，避免逐条删除时反复全量重写。 */
+    public int removeBookmarks(java.util.Collection<String> urls) {
+        if (urls == null || urls.isEmpty()) {
+            return 0;
+        }
         List<Item> list = bookmarks();
-        for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).url.equals(url)) {
+        int removed = 0;
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (urls.contains(list.get(i).url)) {
                 list.remove(i);
-                break;
+                removed++;
             }
         }
-        write(KEY_BOOKMARKS, list);
+        if (removed > 0) {
+            write(KEY_BOOKMARKS, list);
+        }
+        return removed;
     }
 
     public List<Item> history() {
@@ -320,12 +396,21 @@ public class BrowserStore {
         return n;
     }
 
+    /** 默认开启滑动自动隐藏；本次升级一次性切到开启（之后用户手动关闭不再被重置）。 */
     public boolean autoHide() {
+        if (prefs.getInt(KEY_AUTO_HIDE_VER, 0) < 1) {
+            android.content.SharedPreferences.Editor ed = prefs.edit().putInt(KEY_AUTO_HIDE_VER, 1);
+            // 已开「滑动显示停手隐藏」的用户不动，两者互斥
+            if (!prefs.getBoolean(KEY_SWIPE_SHOW_IDLE_HIDE, false)) {
+                ed.putBoolean(KEY_AUTO_HIDE, true);
+            }
+            ed.apply();
+        }
         return prefs.getBoolean(KEY_AUTO_HIDE, true);
     }
 
     public void setAutoHide(boolean on) {
-        prefs.edit().putBoolean(KEY_AUTO_HIDE, on).apply();
+        prefs.edit().putBoolean(KEY_AUTO_HIDE, on).putInt(KEY_AUTO_HIDE_VER, 1).apply();
     }
 
     /** 滑动显示停手隐藏：滑动时顶栏+底栏都显示，停手后都隐藏（与滑动自动隐藏互斥）。 */
@@ -362,13 +447,59 @@ public class BrowserStore {
         prefs.edit().putInt(KEY_BAR_ALPHA, Math.max(35, Math.min(100, value))).apply();
     }
 
-    /** 胶囊悬浮在网页之上（网页满屏），关闭时胶囊占位。 */
-    public boolean floatBars() {
-        return prefs.getBoolean(KEY_FLOAT_BARS, true);
+    /** 胶囊位置模式。新 KEY 未设置时回退到旧 floatBars 布尔值做兼容。 */
+    /** 默认胶囊位置：仅顶栏独立（顶栏占位、底栏压在网页上）。 */
+    public static final String DEFAULT_BAR_MODE = BAR_PLACE_TOP;
+
+    /**
+     * 胶囊位置模式。
+     * 未设置过时按旧 floatBars 布尔值兼容；本次版本把默认值改成「仅顶栏独立」，
+     * 用 KEY_BAR_MODE_VER 做一次性迁移，保证老用户升级后也是新默认。
+     */
+    public String barMode() {
+        String v = prefs.getString(KEY_BAR_MODE, "");
+        boolean migratedDefault = prefs.getInt(KEY_BAR_MODE_VER, 0) >= 2;
+        if (v == null || v.isEmpty()) {
+            String migrated;
+            if (prefs.contains(KEY_FLOAT_BARS)) {
+                migrated = prefs.getBoolean(KEY_FLOAT_BARS, true) ? BAR_FLOAT_BOTH : BAR_PLACE_BOTH;
+            } else {
+                migrated = DEFAULT_BAR_MODE;
+            }
+            v = migrated;
+            prefs.edit().putString(KEY_BAR_MODE, migrated).remove(KEY_FLOAT_BARS).apply();
+        }
+        if (!migratedDefault) {
+            // 一次性把默认模式切到「仅顶栏独立」
+            v = DEFAULT_BAR_MODE;
+            prefs.edit().putString(KEY_BAR_MODE, v).putInt(KEY_BAR_MODE_VER, 2).apply();
+        }
+        return v;
     }
 
+    public void setBarMode(String mode) {
+        prefs.edit().putString(KEY_BAR_MODE, mode).putInt(KEY_BAR_MODE_VER, 2).apply();
+    }
+
+    /** 兼容调用：顶/底都悬浮。已废弃，用 barMode() 替代。 */
+    @Deprecated
+    public boolean floatBars() {
+        return BAR_FLOAT_BOTH.equals(barMode());
+    }
+
+    @Deprecated
     public void setFloatBars(boolean on) {
-        prefs.edit().putBoolean(KEY_FLOAT_BARS, on).apply();
+        setBarMode(on ? BAR_FLOAT_BOTH : BAR_PLACE_BOTH);
+    }
+
+    /** 顶栏是否占位（不是悬浮）。 */
+    public boolean topBarPlaced() {
+        return BAR_PLACE_BOTH.equals(barMode()) || BAR_PLACE_TOP.equals(barMode());
+    }
+
+    /** 底栏是否占位。 */
+    public boolean bottomBarPlaced() {
+        return BAR_PLACE_BOTH.equals(barMode());
     }
 
     /** 自定义主页地址，空串表示使用内置主页。 */
@@ -692,14 +823,20 @@ public class BrowserStore {
         prefs.edit().putBoolean(KEY_TIP_BAR_HIDDEN, hidden).apply();
     }
 
+    /** 默认显示网页名称；本次升级一次性切到名称（之后用户手改不再被重置）。 */
     public String addressMode() {
-        return ADDRESS_TITLE.equals(prefs.getString(KEY_ADDRESS_MODE, ADDRESS_URL))
+        if (prefs.getInt(KEY_ADDRESS_MODE_VER, 0) < 1) {
+            prefs.edit().putString(KEY_ADDRESS_MODE, ADDRESS_TITLE)
+                    .putInt(KEY_ADDRESS_MODE_VER, 1).apply();
+        }
+        return ADDRESS_TITLE.equals(prefs.getString(KEY_ADDRESS_MODE, ADDRESS_TITLE))
                 ? ADDRESS_TITLE : ADDRESS_URL;
     }
 
     public void setAddressMode(String mode) {
         prefs.edit().putString(KEY_ADDRESS_MODE,
-                ADDRESS_TITLE.equals(mode) ? ADDRESS_TITLE : ADDRESS_URL).apply();
+                        ADDRESS_TITLE.equals(mode) ? ADDRESS_TITLE : ADDRESS_URL)
+                .putInt(KEY_ADDRESS_MODE_VER, 1).apply();
     }
 
     /** 网页字体缩放百分比，50~200，默认 100。 */

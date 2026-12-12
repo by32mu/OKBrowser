@@ -348,6 +348,44 @@ public final class WebJs {
             })();
             """;
 
+    /** 拦截非用户手势触发的自动弹窗：广告站常驻脚本定时 window.open，一律丢弃。 */
+    public static final String POPUP_GUARD = """
+            (function(){
+              if (window.__lbPopupGuard) { return; }
+              window.__lbPopupGuard = true;
+              var raw = window.open;
+              window.open = function(){
+                try {
+                  var a = navigator.userActivation;
+                  if (a && a.isActive) { return raw.apply(window, arguments); }
+                } catch (e) {
+                  return raw.apply(window, arguments);
+                }
+                return null;
+              };
+            })();
+            """;
+
+    /** 移除 src 命中广告域名列表的 iframe 与空广告位（hostsJson 为 Java 拼好的 JSON 数组）。 */
+    public static String adClean(String hostsJson) {
+        return "(function(){var H=" + hostsJson + ";if(!H||!H.length){return;}"
+                + "function hit(u){if(!u){return false;}try{"
+                + "var h=new URL(u,location.href).hostname.toLowerCase();"
+                + "for(var i=0;i<H.length;i++){var b=H[i];"
+                + "if(h===b||h.slice(-(b.length+1))==='.'+b){return true;}}"
+                + "}catch(e){}return false;}"
+                + "function kill(){"
+                + "var fr=document.querySelectorAll('iframe');"
+                + "for(var i=0;i<fr.length;i++){var f=fr[i];"
+                + "if(hit(f.getAttribute('src'))){f.style.display='none';"
+                + "if(f.parentNode){f.parentNode.removeChild(f);}}}"
+                + "var ins=document.querySelectorAll('ins.adsbygoogle');"
+                + "for(var j=0;j<ins.length;j++){ins[j].style.display='none';}}"
+                + "kill();setTimeout(kill,800);setTimeout(kill,2000);"
+                + "document.addEventListener('DOMContentLoaded',kill);"
+                + "})();";
+    }
+
     /** 把用户标记的规则注入成样式表（css 由 Java 侧拼好并 JSON 转义）。 */
     public static String applyCss(String quotedCss) {
         return "(function(){var s=document.getElementById('lb-ad-style');"

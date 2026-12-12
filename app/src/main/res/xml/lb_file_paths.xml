@@ -2,4 +2,6 @@
 <paths>
     <!-- 保存网页快照：files/pages/*.mht -->
     <files-path name="saved_pages" path="pages/" />
+    <!-- 导出书签 HTML：files/bookmarks/*.html -->
+    <files-path name="bookmarks" path="bookmarks/" />
 </paths>
