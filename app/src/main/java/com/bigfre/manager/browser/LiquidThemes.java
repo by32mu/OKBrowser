@@ -11,6 +11,8 @@ public final class LiquidThemes {
     /** 主题名称，顺序与下面的颜色数组一致。 */
     public static final String[] NAMES = {"经典", "幻彩", "极光", "晚霞", "深海", "霓虹"};
     public static final int COUNT = NAMES.length;
+    /** 默认皮肤：幻彩。 */
+    private static final int DEFAULT = 1;
 
     private static final String KEY_THEME = "lb_skin_theme";
     private static final String KEY_VER = "lb_skin_theme_ver";
@@ -85,7 +87,7 @@ public final class LiquidThemes {
             }
             ed.apply();
         }
-        return idx(p.getInt(KEY_THEME, 0));
+        return idx(p.getInt(KEY_THEME, DEFAULT));
     }
 
     public static void set(Context c, int theme) {

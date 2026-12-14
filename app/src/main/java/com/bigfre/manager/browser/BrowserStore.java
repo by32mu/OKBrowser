@@ -49,6 +49,7 @@ public class BrowserStore {
     private static final String KEY_RESTORE_LAST = "lb_restore_last";
     private static final String KEY_LAST_PAGE = "lb_last_page";
     private static final String KEY_DOWNLOAD_MODE = "lb_download_mode";
+    private static final String KEY_UPDATE_SKIP = "lb_update_skip_version";
     private static final String KEY_SEARCH_ENGINE = "lb_search_engine";
     private static final String KEY_SEARCH_CUSTOM_NAME = "lb_search_custom_name";
     private static final String KEY_SEARCH_CUSTOM_URL = "lb_search_custom_url";
@@ -846,6 +847,15 @@ public class BrowserStore {
 
     public void setFontSize(int percent) {
         prefs.edit().putInt(KEY_FONT_SIZE, Math.max(50, Math.min(200, percent))).apply();
+    }
+
+    /** 自动检查更新时不再提醒的版本号（用户点了「本版本不提醒」）。 */
+    public String updateSkipVersion() {
+        return prefs.getString(KEY_UPDATE_SKIP, "");
+    }
+
+    public void setUpdateSkipVersion(String ver) {
+        prefs.edit().putString(KEY_UPDATE_SKIP, ver == null ? "" : ver).apply();
     }
 
     /** 导出书签、历史、主页与脚本为 JSON，用于 WebDAV 备份。 */

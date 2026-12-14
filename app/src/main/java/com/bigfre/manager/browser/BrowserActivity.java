@@ -395,6 +395,8 @@ public class BrowserActivity extends BaseActivity {
         if (store.davAuto() && !store.davUrl().isEmpty()) {
             main.postDelayed(() -> davDownload(true), 1500);
         }
+        // 每次启动静默检查一次更新：不提示，发现新版本才弹窗
+        main.postDelayed(() -> checkForUpdate(true), 1200);
     }
 
     @Override
@@ -5237,6 +5239,13 @@ public class BrowserActivity extends BaseActivity {
                     openChild(this::showMenu, this::showChangelogPanel);
                 }));
         p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_refresh, "检查更新",
+                "当前版本 " + appVersion(), null, null, v -> {
+                    panelStack.clear();
+                    p.dismiss();
+                    checkForUpdate(false);
+                }));
+        p.body.addView(BrowserUi.divider(this));
         p.body.addView(BrowserUi.rowIcon(this, R.drawable.lb_ic_info, "关于 OK 浏览器",
                 "版本、包名与应用简介", null, null, v -> {
                     openChild(this::showMenu, this::showAboutPanel);
@@ -5261,6 +5270,11 @@ public class BrowserActivity extends BaseActivity {
     private void showChangelogPanel() {
         BrowserUi.Panel p = BrowserUi.listPanel(this, "更新日志");
         final String[][] logs = new String[][]{
+                {"1.0.14 · 2026-12-14",
+                        "新增「检查更新」：菜单 → 工具 → 检查更新，可手动查询 GitHub 最新版本",
+                        "每次启动静默检查一次更新：没有新版本不打扰，发现新版本才弹窗",
+                        "更新弹窗展示更新内容、文件大小，可一键下载新版或打开发布页；选「本版本不提醒」后该版本不再自动弹窗",
+                        "主题皮肤默认改为「幻彩」"},
                 {"1.0.13 · 2026-12-12",
                         "书签支持 HTML 导入（Chrome / Edge / Firefox 导出文件），新增分组与多选（批量删除 / 移动分组 / 导出），新增书签不再自动塞进首页",
                         "网页下拉刷新：下拉显示标识、松手才刷新、上拉取消",
@@ -5363,6 +5377,165 @@ public class BrowserActivity extends BaseActivity {
         } catch (Exception e) {
             return "未知版本";
         }
+    }
+
+    private static final String UPDATE_API =
+            "https://api.github.com/repos/by32mu/OKBrowser/releases/latest";
+
+    /** 检查更新：后台查询 GitHub 最新 Release，与当前版本比较后提示或展示更新内容。 */
+    private void checkForUpdate(final boolean silent) {
+        if (!silent) {
+            toast("正在检查更新…");
+        }
+        new Thread(() -> {
+            String body = null;
+            String error = null;
+            try {
+                body = httpGetText(UPDATE_API);
+            } catch (Exception e) {
+                error = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            final String text = body;
+            final String err = error;
+            runOnUiThread(() -> {
+                if (text == null) {
+                    if (!silent) {
+                        toast("检查更新失败：" + (err == null ? "网络异常" : err));
+                    }
+                    return;
+                }
+                try {
+                    JSONObject json = new JSONObject(text);
+                    String tag = json.optString("tag_name", "").trim();
+                    String remote = (tag.startsWith("v") || tag.startsWith("V"))
+                            ? tag.substring(1) : tag;
+                    String current = currentVersionName();
+                    if (remote.isEmpty()) {
+                        if (!silent) {
+                            toast("检查更新失败：未获取到版本号");
+                        }
+                        return;
+                    }
+                    if (compareVersion(remote, current) <= 0) {
+                        if (!silent) {
+                            toast("已是最新版本 " + current);
+                        }
+                        return;
+                    }
+                    if (silent && remote.equals(store.updateSkipVersion())) {
+                        return; // 用户选了「本版本不提醒」
+                    }
+                    String notes = json.optString("body", "");
+                    String pageUrl = json.optString("html_url", "");
+                    String apkUrl = "";
+                    String apkName = "OKBrowser-" + remote + ".apk";
+                    long apkSize = 0;
+                    JSONArray assets = json.optJSONArray("assets");
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            JSONObject a = assets.optJSONObject(i);
+                            if (a == null) {
+                                continue;
+                            }
+                            String n = a.optString("name", "");
+                            if (n.toLowerCase(Locale.US).endsWith(".apk")) {
+                                apkUrl = a.optString("browser_download_url", "");
+                                apkName = n;
+                                apkSize = a.optLong("size", 0);
+                                break;
+                            }
+                        }
+                    }
+                    if (apkUrl.isEmpty()) {
+                        apkUrl = "https://github.com/by32mu/OKBrowser/releases/download/"
+                                + tag + "/" + apkName;
+                    }
+                    showUpdatePanel(tag, remote, notes, pageUrl, apkUrl, apkName, apkSize);
+                } catch (Exception e) {
+                    if (!silent) {
+                        toast("检查更新失败：返回内容无法解析");
+                    }
+                }
+            });
+        }).start();
+    }
+
+    private String currentVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 比较版本号：a 大于 b 返回 1，小于返回 -1，相等返回 0。 */
+    private static int compareVersion(String a, String b) {
+        String[] pa = a == null ? new String[0] : a.trim().split("[^0-9]+");
+        String[] pb = b == null ? new String[0] : b.trim().split("[^0-9]+");
+        int n = Math.max(pa.length, pb.length);
+        for (int i = 0; i < n; i++) {
+            long va = i < pa.length ? parseVersionPart(pa[i]) : 0;
+            long vb = i < pb.length ? parseVersionPart(pb[i]) : 0;
+            if (va != vb) {
+                return va > vb ? 1 : -1;
+            }
+        }
+        return 0;
+    }
+
+    private static long parseVersionPart(String s) {
+        try {
+            return Long.parseLong(s);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /** 去掉 Release 说明里的 Markdown 标记，直接作为纯文本展示。 */
+    private static String cleanReleaseNotes(String notes) {
+        if (notes == null) {
+            return "";
+        }
+        String s = notes.replace("\r", "");
+        s = s.replaceAll("(?m)^#{1,6}\\s*", "");
+        s = s.replace("**", "").replace("`", "");
+        return s.trim();
+    }
+
+    /** 发现新版本：展示更新说明，可打开下载或发布页。 */
+    private void showUpdatePanel(String tag, String ver, String notes, String pageUrl,
+                                 final String apkUrl, final String apkName, long apkSize) {
+        BrowserUi.Panel p = BrowserUi.listPanel(this, "发现新版本 " + ver);
+        p.body.addView(BrowserUi.row(this, "当前版本 " + currentVersionName(),
+                "最新版本 " + tag + (apkSize > 0 ? " · " + sizeText(apkSize) : ""), null));
+        p.body.addView(BrowserUi.divider(this));
+        p.body.addView(BrowserUi.sectionLabel(this, "更新内容"));
+        String notesText = cleanReleaseNotes(notes);
+        if (notesText.isEmpty()) {
+            notesText = "暂无更新说明";
+        }
+        TextView bodyView = BrowserUi.text(this, notesText, 12.5f, BrowserUi.primary(this), false);
+        bodyView.setLineSpacing(BrowserUi.dp(this, 2), 1f);
+        bodyView.setPadding(BrowserUi.dp(this, 4), BrowserUi.dp(this, 2),
+                BrowserUi.dp(this, 4), BrowserUi.dp(this, 6));
+        p.body.addView(bodyView);
+        if (!pageUrl.isEmpty()) {
+            p.addAction("发布页", BrowserUi.secondary(this), v -> {
+                p.dismiss();
+                loadUrl(pageUrl);
+            });
+        }
+        p.addAction("本版本不提醒", BrowserUi.secondary(this), v -> {
+            store.setUpdateSkipVersion(ver);
+            p.dismiss();
+        });
+        if (!apkUrl.isEmpty()) {
+            p.addAction("下载新版", BrowserUi.blue(this), v -> {
+                p.dismiss();
+                startDownload(apkUrl, apkName);
+            });
+        }
+        p.show();
     }
 
     /** 主页子页：设为主页 / 自定义主页 / 恢复内置。 */
